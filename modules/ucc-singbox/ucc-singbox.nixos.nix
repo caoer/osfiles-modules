@@ -691,33 +691,37 @@ let
         say "ignored a frame without a rev"
         continue
       fi
-      # Coalesce close revs: drain any already-queued frames and wait up to
-      # coalesce_sec trailing (capped at coalesce_max_sec total) for further
-      # revs before running one update for the highest rev in the batch.
+      # Coalesce close revs: wait up to coalesce_sec trailing (capped at
+      # coalesce_max_sec total) for further revs before running one update for
+      # the highest rev in the batch. Never call `read -t 0`: in bash it probes
+      # readiness without consuming input (spinning when queued, or returning 1
+      # like EOF when empty).
       batched=1
-      deadline=$((SECONDS + coalesce_max_sec))
-      while :; do
-        wait_s=0
-        if [ "$coalesce_sec" -gt 0 ]; then
+      if [ "$coalesce_sec" -gt 0 ] && [ "$coalesce_max_sec" -gt 0 ]; then
+        deadline=$((SECONDS + coalesce_max_sec))
+        while :; do
           rem=$((deadline - SECONDS))
-          if [ "$rem" -gt 0 ]; then
-            wait_s="$coalesce_sec"
-            if [ "$wait_s" -gt "$rem" ]; then wait_s="$rem"; fi
+          if [ "$rem" -le 0 ]; then
+            break
           fi
-        fi
-        if IFS= read -r -t "$wait_s" next_frame; then
-          next_rev="$(printf '%s\n' "$next_frame" | $jq -r '.rev | numbers' 2>/dev/null || true)"
-          if [ -n "$next_rev" ]; then
-            if [ "$next_rev" -gt "$rev" ] 2>/dev/null; then rev="$next_rev"; fi
-            batched=$((batched + 1))
+          wait_s="$coalesce_sec"
+          if [ "$wait_s" -gt "$rem" ]; then wait_s="$rem"; fi
+          if IFS= read -r -t "$wait_s" next_frame; then
+            next_rev="$(printf '%s\n' "$next_frame" | $jq -r '.rev | numbers' 2>/dev/null || true)"
+            if [ -n "$next_rev" ]; then
+              if [ "$next_rev" -gt "$rev" ] 2>/dev/null; then rev="$next_rev"; fi
+              batched=$((batched + 1))
+            else
+              say "ignored a frame without a rev"
+            fi
+          else
+            rc=$?
+            # With wait_s >= 1, bash read -t returns >128 on timeout, 1 on EOF.
+            if [ "$rc" -le 128 ]; then eof=1; fi
+            break
           fi
-        else
-          rc=$?
-          # bash read -t returns >128 on timeout, 1 on EOF
-          if [ "$rc" -le 128 ]; then eof=1; fi
-          break
-        fi
-      done
+        done
+      fi
       if [ "$batched" -gt 1 ]; then
         say "coalesced $batched rev frames into rev $rev"
       fi
@@ -807,24 +811,28 @@ let
   # the kernel's connected route while the tun is up; suppress_prefixlength 0
   # lets the lookup fall through when it is not. 5190 sorts ahead of
   # tailscale (5210+), sing-box (9000+) and agent-runtime (9200+).
-  tunSubnetRules = [
-    "-4 rule %s priority 5190 to 192.0.2.0/30 lookup main suppress_prefixlength 0"
-    "-6 rule %s priority 5190 to fdfe:dcba:9876::/126 lookup main suppress_prefixlength 0"
+  tunSubnetSpecs = [
+    {
+      fam = "-4";
+      cidr = "192.0.2.0/30";
+    }
+    {
+      fam = "-6";
+      cidr = "fdfe:dcba:9876::/126";
+    }
   ];
-  delTunSubnetRules = lib.concatMapStrings (r: ''
-    while ${pkgs.iproute2}/bin/ip ${lib.replaceStrings [ "%s" ] [ "del" ] r} 2>/dev/null; do :; done
-  '') tunSubnetRules;
+  delTunSubnetRules = lib.concatMapStrings (s: ''
+    while ${pkgs.iproute2}/bin/ip ${s.fam} rule del priority 5190 to ${s.cidr} lookup main suppress_prefixlength 0 2>/dev/null; do :; done
+  '') tunSubnetSpecs;
   tunSubnetRule = pkgs.writeShellScript "${serviceName}-tun-subnet-rule" ''
     set +e
     ip=${pkgs.iproute2}/bin/ip
-    if ! $ip -4 rule show priority 5190 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q 'to 192\.0\.2\.0/30 .*lookup main'; then
-      $ip -4 rule add priority 5190 to 192.0.2.0/30 lookup main suppress_prefixlength 0 \
-        || echo "${serviceName}: not installed: ip -4 rule add priority 5190 to 192.0.2.0/30 lookup main suppress_prefixlength 0" >&2
-    fi
-    if ! $ip -6 rule show priority 5190 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q 'to fdfe:dcba:9876::/126 .*lookup main'; then
-      $ip -6 rule add priority 5190 to fdfe:dcba:9876::/126 lookup main suppress_prefixlength 0 \
-        || echo "${serviceName}: not installed: ip -6 rule add priority 5190 to fdfe:dcba:9876::/126 lookup main suppress_prefixlength 0" >&2
-    fi
+    ${lib.concatMapStrings (s: ''
+      if ! $ip ${s.fam} rule show priority 5190 2>/dev/null | ${pkgs.gnugrep}/bin/grep -F 'to ${s.cidr} ' | ${pkgs.gnugrep}/bin/grep -Fq 'lookup main'; then
+        $ip ${s.fam} rule add priority 5190 to ${s.cidr} lookup main suppress_prefixlength 0 \
+          || echo "${serviceName}: not installed: ip ${s.fam} rule add priority 5190 to ${s.cidr} lookup main suppress_prefixlength 0" >&2
+      fi
+    '') tunSubnetSpecs}
     exit 0
   '';
 
