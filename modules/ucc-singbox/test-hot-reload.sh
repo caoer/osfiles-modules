@@ -692,6 +692,40 @@ assert_contains "$(cat "$WORK_DIR/case-s10/events.log")" "systemctl:reload:lock=
 if grep -q "restart" "$WORK_DIR/case-s10/systemctl.log"; then fail "S10 unexpectedly restarted on veth churn"; fi
 pass "S10 (real updateScript, P2-2): ephemeral veth* churn + route add -> hot-reload (0 restarts)"
 
+# S11: fleetClient coalesces back-to-back rev frames into one update for max rev
+FC_DIR="$WORK_DIR/case-s11"
+mkdir -p "$FC_DIR"
+cat > "$FC_DIR/update-mock.sh" <<EOF_U
+#!/usr/bin/env bash
+echo "update-call" >> "$FC_DIR/calls.log"
+printf 'applied\n' > "\$1"
+EOF_U
+chmod +x "$FC_DIR/update-mock.sh"
+FC_LOOP="$(sed -n '/# BEGIN UCC_SINGBOX_FLEET_CLIENT_LOOP/,/# END UCC_SINGBOX_FLEET_CLIENT_LOOP/p' "$MODULE_NIX" \
+  | sed -e "s|\${updateScript}|$FC_DIR/update-mock.sh|g" -e "s|''\\\$|\$|g")"
+cat > "$FC_DIR/run-fc.sh" <<EOF_FC
+#!/usr/bin/env bash
+set -u
+jq="\$(command -v jq)"
+say() { echo "test-fleet: \$*" >&2; }
+coalesce_sec=1
+coalesce_max_sec=3
+res="$FC_DIR/res"
+$FC_LOOP
+EOF_FC
+chmod +x "$FC_DIR/run-fc.sh"
+(
+  printf '{"rev": 635}\n'
+  sleep 0.2
+  printf '{"rev": 636}\n'
+  sleep 0.2
+  printf '{"rev": 639}\n'
+) | "$FC_DIR/run-fc.sh" > "$FC_DIR/out.json" 2> "$FC_DIR/err.log"
+assert_eq "$(wc -l < "$FC_DIR/calls.log" | tr -d ' ')" "1" "S11 update call count"
+assert_eq "$(jq -r '.applied' "$FC_DIR/out.json")" "639" "S11 applied highest rev"
+assert_contains "$(cat "$FC_DIR/err.log")" "coalesced 3 rev frames into rev 639" "S11 logged coalescing"
+pass "S11 (real fleetClient loop): 3 close rev frames coalesced into 1 update for highest rev (639)"
+
 # ── G4: Claude 0-diff repo check (works on feature branch AND merged main) ───
 if git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
   DIFF_BASE="origin/main"

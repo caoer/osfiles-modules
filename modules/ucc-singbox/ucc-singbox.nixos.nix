@@ -666,12 +666,16 @@ let
   # --- Fleet socket client (plan § 3.4), run by websocat on the socket ---
   # stdout is the socket, one frame per line; logs go to stderr. The first
   # frame carries the token — read from the secret on stdin, so it is never on
-  # an argv or in the URL. Each {"rev": N} runs one update and answers
-  # {"applied": N}, {"unchanged": N} or {"failed": N, "error": "<line>"}.
+  # an argv or in the URL. Each {"rev": N} (coalescing any further frames that
+  # arrive within fleetCoalesceSeconds or are already queued on stdin) runs one
+  # update and answers {"applied": N}, {"unchanged": N} or
+  # {"failed": N, "error": "<line>"} for the highest rev in the batch.
   fleetClient = pkgs.writeShellScript "${serviceName}-fleet-client" ''
     set -u
     jq=${pkgs.jq}/bin/jq
     say() { echo "${serviceName}-fleet: $*" >&2; }
+    coalesce_sec=${toString cfg.fleetCoalesceSeconds}
+    coalesce_max_sec=${toString cfg.fleetCoalesceMaxWaitSeconds}
 
     $jq -Rsc --arg host "$(cat /proc/sys/kernel/hostname)" \
       '{token: rtrimstr("\n"), host: $host}' \
@@ -679,11 +683,43 @@ let
 
     res="$(mktemp)"
     trap 'rm -f "$res"' EXIT
-    while IFS= read -r frame; do
+    # BEGIN UCC_SINGBOX_FLEET_CLIENT_LOOP
+    eof=0
+    while [ "$eof" = 0 ] && IFS= read -r frame; do
       rev="$(printf '%s\n' "$frame" | $jq -r '.rev | numbers' 2>/dev/null || true)"
       if [ -z "$rev" ]; then
         say "ignored a frame without a rev"
         continue
+      fi
+      # Coalesce close revs: drain any already-queued frames and wait up to
+      # coalesce_sec trailing (capped at coalesce_max_sec total) for further
+      # revs before running one update for the highest rev in the batch.
+      batched=1
+      deadline=$((SECONDS + coalesce_max_sec))
+      while :; do
+        wait_s=0
+        if [ "$coalesce_sec" -gt 0 ]; then
+          rem=$((deadline - SECONDS))
+          if [ "$rem" -gt 0 ]; then
+            wait_s="$coalesce_sec"
+            if [ "$wait_s" -gt "$rem" ]; then wait_s="$rem"; fi
+          fi
+        fi
+        if IFS= read -r -t "$wait_s" next_frame; then
+          next_rev="$(printf '%s\n' "$next_frame" | $jq -r '.rev | numbers' 2>/dev/null || true)"
+          if [ -n "$next_rev" ]; then
+            if [ "$next_rev" -gt "$rev" ] 2>/dev/null; then rev="$next_rev"; fi
+            batched=$((batched + 1))
+          fi
+        else
+          rc=$?
+          # bash read -t returns >128 on timeout, 1 on EOF
+          if [ "$rc" -le 128 ]; then eof=1; fi
+          break
+        fi
+      done
+      if [ "$batched" -gt 1 ]; then
+        say "coalesced $batched rev frames into rev $rev"
       fi
       : > "$res"
       ${updateScript} "$res" >&2 || true
@@ -700,6 +736,7 @@ let
           ;;
       esac
     done
+    # END UCC_SINGBOX_FLEET_CLIENT_LOOP
     say "socket closed"
   '';
 
@@ -779,11 +816,15 @@ let
   '') tunSubnetRules;
   tunSubnetRule = pkgs.writeShellScript "${serviceName}-tun-subnet-rule" ''
     set +e
-    ${delTunSubnetRules}
-    ${lib.concatMapStrings (r: ''
-      ${pkgs.iproute2}/bin/ip ${lib.replaceStrings [ "%s" ] [ "add" ] r} \
-        || echo "${serviceName}: not installed: ip ${lib.replaceStrings [ "%s" ] [ "add" ] r}" >&2
-    '') tunSubnetRules}
+    ip=${pkgs.iproute2}/bin/ip
+    if ! $ip -4 rule show priority 5190 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q 'to 192\.0\.2\.0/30 .*lookup main'; then
+      $ip -4 rule add priority 5190 to 192.0.2.0/30 lookup main suppress_prefixlength 0 \
+        || echo "${serviceName}: not installed: ip -4 rule add priority 5190 to 192.0.2.0/30 lookup main suppress_prefixlength 0" >&2
+    fi
+    if ! $ip -6 rule show priority 5190 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q 'to fdfe:dcba:9876::/126 .*lookup main'; then
+      $ip -6 rule add priority 5190 to fdfe:dcba:9876::/126 lookup main suppress_prefixlength 0 \
+        || echo "${serviceName}: not installed: ip -6 rule add priority 5190 to fdfe:dcba:9876::/126 lookup main suppress_prefixlength 0" >&2
+    fi
     exit 0
   '';
 
@@ -976,6 +1017,18 @@ in
       ];
       default = "info";
       description = "sing-box log level.";
+    };
+
+    fleetCoalesceSeconds = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 5;
+      description = "Trailing seconds to coalesce back-to-back fleet socket rev frames into one update.";
+    };
+
+    fleetCoalesceMaxWaitSeconds = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 30;
+      description = "Maximum total seconds fleetClient will coalesce consecutive rev frames before applying.";
     };
   };
 
