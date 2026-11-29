@@ -714,10 +714,10 @@ index 0000000..658e1ed
 +}
 diff --git a/box_reload.go b/box_reload.go
 new file mode 100644
-index 0000000..c261a37
+index 0000000..575bad6
 --- /dev/null
 +++ b/box_reload.go
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,438 @@
 +package box
 +
 +import (
@@ -739,6 +739,11 @@ index 0000000..c261a37
 +	N "github.com/sagernet/sing/common/network"
 +	"github.com/sagernet/sing/service"
 +)
++
++// testAfterPrepareRules is an optional test hook invoked after PrepareRules
++// and before ApplyDiff/SwapRules so unit tests can inject a rule whose Start
++// blocks and fails mid-reload.
++var testAfterPrepareRules func([]adapter.Rule) []adapter.Rule
 +
 +func outboundTagFor(index int, ob option.Outbound) string {
 +	if ob.Tag != "" {
@@ -1001,6 +1006,9 @@ index 0000000..c261a37
 +	if err != nil {
 +		return false, err
 +	}
++	if testAfterPrepareRules != nil {
++		preparedRules = testAfterPrepareRules(preparedRules)
++	}
 +
 +	// Build final ordered outbound slice.
 +	ordered := make([]adapter.Outbound, 0, len(newOrder))
@@ -1028,6 +1036,7 @@ index 0000000..c261a37
 +	oldRules, err := s.router.SwapRules(preparedRules)
 +	if err != nil {
 +		rollbackOutbounds()
++		s.router.CloseChangedConnections()
 +		return false, err
 +	}
 +
@@ -1149,16 +1158,17 @@ index 0000000..c261a37
 +}
 diff --git a/box_reload_test.go b/box_reload_test.go
 new file mode 100644
-index 0000000..06a63d8
+index 0000000..7bb184c
 --- /dev/null
 +++ b/box_reload_test.go
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,718 @@
 +package box_test
 +
 +import (
 +	"bufio"
 +	"context"
 +	"encoding/binary"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net"
@@ -1169,6 +1179,7 @@ index 0000000..06a63d8
 +
 +	box "github.com/sagernet/sing-box"
 +	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
 +	"github.com/sagernet/sing-box/include"
 +	"github.com/sagernet/sing-box/option"
 +	"github.com/sagernet/sing/common/json"
@@ -1616,6 +1627,259 @@ index 0000000..06a63d8
 +		t.Fatalf("untouched agy-keep on exit-x2 should survive, got %q", got)
 +	}
 +}
++
++// N2: A domain/protocol rule placed ahead of a sniff rule must be re-evaluated
++// against pre-sniff metadata so an identical-rule reload closes 0 conns on an
++// already-sniffed flow, while a post-sniff domain rule change still closes it.
++func TestReloadRoutesAndOutboundsN2DomainRuleBeforeSniff(t *testing.T) {
++	portA := startTestSocks5Server(t, "EXIT-A")
++	portB := startTestSocks5Server(t, "EXIT-B")
++
++	ctx := testContext()
++	cfgV1 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-a", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-b", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "domain_suffix": ["sniffed.example"], "outbound": "exit-b" },
++				{ "action": "sniff" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n2/"], "outbound": "exit-a" }
++			]
++		}
++	}`, portA, portB)
++	optsV1 := parseOptions(t, ctx, cfgV1)
++
++	b, err := box.New(box.Options{Context: ctx, Options: optsV1})
++	if err != nil {
++		t.Fatalf("box.New: %v", err)
++	}
++	if err := b.Start(); err != nil {
++		t.Fatalf("box.Start: %v", err)
++	}
++	defer func() { _ = b.Close() }()
++
++	client, server := net.Pipe()
++	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
++	md := adapter.InboundContext{
++		Inbound:     "tun-in",
++		InboundType: "tun",
++		IPVersion:   4,
++		Source:      M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 50001),
++		Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.10"), 80),
++		ProcessInfo: &adapter.ConnectionOwner{
++			ProcessPaths: []string{"/home/u/.local/share/ucc/profiles/agy-n2/bin/agy"},
++		},
++	}
++	go b.Router().RouteConnectionEx(context.Background(), server, md, nil)
++	reader := bufio.NewReader(client)
++
++	// Send an HTTP request whose Host header triggers actionSniff (Protocol=http,
++	// Domain=sniffed.example). Rule 0 (domain_suffix before sniff) must NOT have
++	// matched pre-sniff, so the flow must route to exit-a.
++	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
++	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: sniffed.example\r\n\r\n"); err != nil {
++		t.Fatalf("write http request: %v", err)
++	}
++	for _, want := range []string{"EXIT-A:GET / HTTP/1.1", "EXIT-A:Host: sniffed.example", "EXIT-A:"} {
++		line, err := reader.ReadString('\n')
++		if err != nil {
++			t.Fatalf("read echoed http line (want %q): %v", want, err)
++		}
++		if strings.TrimSpace(line) != want {
++			t.Fatalf("pre-reload echoed line = %q, want %q", strings.TrimSpace(line), want)
++		}
++	}
++	_ = client.SetDeadline(time.Time{})
++
++	// Identical-rule reload MUST close 0 conns (the domain rule ahead of sniff
++	// must not falsely match the post-sniff Domain).
++	optsV1Identical := parseOptions(t, ctx, cfgV1)
++	reloaded, err := b.ReloadRoutesAndOutbounds(optsV1, optsV1Identical)
++	if err != nil || !reloaded {
++		t.Fatalf("identical-rule reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	if got := roundTripLine(t, client, reader, "after-identical-reload"); got != "EXIT-A:after-identical-reload" {
++		t.Fatalf("N2 regression: unchanged sniffed conn closed or rerouted on identical-rule reload, got %q", got)
++	}
++
++	// Conversely, adding a matching domain rule AFTER sniff that rebinds
++	// sniffed.example to exit-b MUST close the connection.
++	cfgV2 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-a", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-b", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "domain_suffix": ["sniffed.example"], "outbound": "exit-b" },
++				{ "action": "sniff" },
++				{ "domain_suffix": ["sniffed.example"], "outbound": "exit-b" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n2/"], "outbound": "exit-a" }
++			]
++		}
++	}`, portA, portB)
++	optsV2 := parseOptions(t, ctx, cfgV2)
++	reloaded, err = b.ReloadRoutesAndOutbounds(optsV1Identical, optsV2)
++	if err != nil || !reloaded {
++		t.Fatalf("v1->v2 post-sniff rule change reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	assertConnClosed(t, client, reader, "post-sniff domain rule change conn")
++}
++
++type stubRuleAction struct{}
++
++func (stubRuleAction) Type() string   { return C.RuleActionTypeRoute }
++func (stubRuleAction) String() string { return "stub-fail-rule" }
++
++type blockingFailRule struct {
++	inStart      chan struct{}
++	releaseStart chan struct{}
++	err          error
++}
++
++func (r *blockingFailRule) Match(*adapter.InboundContext) bool { return false }
++func (r *blockingFailRule) String() string                     { return "blockingFailRule" }
++func (r *blockingFailRule) Type() string                       { return C.RuleTypeDefault }
++func (r *blockingFailRule) Action() adapter.RuleAction         { return stubRuleAction{} }
++func (r *blockingFailRule) Close() error                       { return nil }
++func (r *blockingFailRule) Start() error {
++	close(r.inStart)
++	<-r.releaseStart
++	return r.err
++}
++
++// N1: If SwapRules fails after ApplyDiff has published new outbound instances,
++// rollback must restore old outbounds AND close any connection opened through
++// the newly published instance during the SwapRules window while keeping
++// pre-existing connections on the restored old outbound alive.
++func TestReloadRoutesAndOutboundsN1RollbackClosesNewConns(t *testing.T) {
++	portOld := startTestSocks5Server(t, "EXIT-OLD")
++	portNew := startTestSocks5Server(t, "EXIT-NEW")
++
++	ctx := testContext()
++	cfgV1 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-t", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n1/"], "outbound": "exit-t" }
++			]
++		}
++	}`, portOld)
++	cfgV2 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-t", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n1/"], "outbound": "exit-t" }
++			]
++		}
++	}`, portNew)
++
++	optsV1 := parseOptions(t, ctx, cfgV1)
++	optsV2 := parseOptions(t, ctx, cfgV2)
++
++	b, err := box.New(box.Options{Context: ctx, Options: optsV1})
++	if err != nil {
++		t.Fatalf("box.New: %v", err)
++	}
++	if err := b.Start(); err != nil {
++		t.Fatalf("box.Start: %v", err)
++	}
++	defer func() { _ = b.Close() }()
++
++	oldExitT, ok := b.Outbound().Outbound("exit-t")
++	if !ok {
++		t.Fatal("missing initial exit-t")
++	}
++
++	procPath := "/home/u/.local/share/ucc/profiles/agy-n1/bin/agy"
++	connOld, rOld := openRoutedPipe(t, b, procPath)
++	if got := roundTripLine(t, connOld, rOld, "before"); got != "EXIT-OLD:before" {
++		t.Fatalf("pre-reload conn expected EXIT-OLD, got %q", got)
++	}
++
++	failRule := &blockingFailRule{
++		inStart:      make(chan struct{}),
++		releaseStart: make(chan struct{}),
++		err:          errors.New("simulated rule start failure"),
++	}
++	box.SetTestAfterPrepareRules(func(rules []adapter.Rule) []adapter.Rule {
++		return append(rules, failRule)
++	})
++	t.Cleanup(func() { box.SetTestAfterPrepareRules(nil) })
++
++	type reloadRes struct {
++		reloaded bool
++		err      error
++	}
++	doneCh := make(chan reloadRes, 1)
++	go func() {
++		reloaded, reloadErr := b.ReloadRoutesAndOutbounds(optsV1, optsV2)
++		doneCh <- reloadRes{reloaded: reloaded, err: reloadErr}
++	}()
++
++	// Wait until ApplyDiff has published new exit-t and SwapRules is blocked inside rule.Start().
++	select {
++	case <-failRule.inStart:
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for SwapRules to enter rule.Start")
++	}
++
++	// Dial on tag exit-t during the block: it must land on the newly published EXIT-NEW instance.
++	connDuringBlock, rDuringBlock := openRoutedPipe(t, b, procPath)
++	if got := roundTripLine(t, connDuringBlock, rDuringBlock, "during-block"); got != "EXIT-NEW:during-block" {
++		close(failRule.releaseStart)
++		t.Fatalf("conn dialed during SwapRules block expected EXIT-NEW, got %q", got)
++	}
++
++	// Unblock rule.Start so SwapRules fails and triggers rollback + CloseChangedConnections.
++	close(failRule.releaseStart)
++	res := <-doneCh
++	if res.reloaded || res.err == nil {
++		t.Fatalf("expected failed reload after rule.Start error, got reloaded=%v err=%v", res.reloaded, res.err)
++	}
++
++	// Outbound tag must be restored to oldExitT.
++	restoredExitT, ok := b.Outbound().Outbound("exit-t")
++	if !ok || restoredExitT != oldExitT {
++		t.Fatalf("exit-t was not rolled back to original instance")
++	}
++
++	// Connection opened through EXIT-NEW during the SwapRules window MUST be closed.
++	assertConnClosed(t, connDuringBlock, rDuringBlock, "N1 conn dialed on new exit-t during SwapRules block")
++
++	// Pre-existing connection on EXIT-OLD MUST stay alive.
++	if got := roundTripLine(t, connOld, rOld, "after-rollback"); got != "EXIT-OLD:after-rollback" {
++		t.Fatalf("pre-existing conn on restored exit-t should survive rollback, got %q", got)
++	}
++
++	// Subsequent new dials must use restored EXIT-OLD.
++	connAfter, rAfter := openRoutedPipe(t, b, procPath)
++	if got := roundTripLine(t, connAfter, rAfter, "new-after"); got != "EXIT-OLD:new-after" {
++		t.Fatalf("post-rollback dial expected EXIT-OLD, got %q", got)
++	}
++}
 diff --git a/cmd/sing-box/cmd_run.go b/cmd/sing-box/cmd_run.go
 index fecd99a..cc10ba1 100644
 --- a/cmd/sing-box/cmd_run.go
@@ -1674,6 +1938,19 @@ index fecd99a..cc10ba1 100644
  		}
  	}
  }
+diff --git a/export_reload_test.go b/export_reload_test.go
+new file mode 100644
+index 0000000..473f68c
+--- /dev/null
++++ b/export_reload_test.go
+@@ -0,0 +1,7 @@
++package box
++
++import "github.com/sagernet/sing-box/adapter"
++
++func SetTestAfterPrepareRules(fn func([]adapter.Rule) []adapter.Rule) {
++	testAfterPrepareRules = fn
++}
 diff --git a/route/conn.go b/route/conn.go
 index 4e527c5..3066717 100644
 --- a/route/conn.go
@@ -1689,7 +1966,7 @@ index 4e527c5..3066717 100644
  		return
  	}
 diff --git a/route/flow_tracker.go b/route/flow_tracker.go
-index 6b07cab..4118c1d 100644
+index 6b07cab..2237bc4 100644
 --- a/route/flow_tracker.go
 +++ b/route/flow_tracker.go
 @@ -10,12 +10,14 @@ import (
@@ -1707,7 +1984,7 @@ index 6b07cab..4118c1d 100644
  	_ tun.FlowTracker = multiFlowTracker(nil)
  )
  
-@@ -148,3 +150,56 @@ func (t *flowInterrupter) CloseFlow(reason tun.FlowCloseReason) {
+@@ -148,3 +150,59 @@ func (t *flowInterrupter) CloseFlow(reason tun.FlowCloseReason) {
  		remove()
  	}
  }
@@ -1716,17 +1993,19 @@ index 6b07cab..4118c1d 100644
 +	router           *Router
 +	reloadGen        uint64
 +	metadata         adapter.InboundContext
++	postSniff        sniffSnapshot
 +	effectiveDest    M.Socksaddr
 +	selectedOutbound adapter.Outbound
 +	outboundChain    []adapter.Outbound
 +	remove           func()
 +}
 +
-+func newReloadFlowTracker(router *Router, reloadGen uint64, metadata adapter.InboundContext, effectiveDest M.Socksaddr, selectedOutbound adapter.Outbound, outboundChain []adapter.Outbound) *reloadFlowTracker {
++func newReloadFlowTracker(router *Router, reloadGen uint64, metadata adapter.InboundContext, postSniff sniffSnapshot, effectiveDest M.Socksaddr, selectedOutbound adapter.Outbound, outboundChain []adapter.Outbound) *reloadFlowTracker {
 +	return &reloadFlowTracker{
 +		router:           router,
 +		reloadGen:        reloadGen,
 +		metadata:         metadata,
++		postSniff:        postSniff,
 +		effectiveDest:    effectiveDest,
 +		selectedOutbound: selectedOutbound,
 +		outboundChain:    outboundChain,
@@ -1736,6 +2015,7 @@ index 6b07cab..4118c1d 100644
 +func (t *reloadFlowTracker) AttachFlow(handle tun.FlowHandle) {
 +	remove, ok := t.router.registerActiveConn(t.reloadGen, &activeRouteConn{
 +		metadata:         t.metadata,
++		postSniff:        t.postSniff,
 +		effectiveDest:    t.effectiveDest,
 +		selectedOutbound: t.selectedOutbound,
 +		outboundChain:    t.outboundChain,
@@ -1836,25 +2116,42 @@ index 9ff9a68..62dbfe2 100644
  		if defaultOutbound != nil {
  			outboundQueue = append(outboundQueue, defaultOutbound.Tag())
 diff --git a/route/route.go b/route/route.go
-index 24befe3..c20f728 100644
+index 24befe3..3ded6a9 100644
 --- a/route/route.go
 +++ b/route/route.go
-@@ -106,6 +106,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+@@ -106,6 +106,13 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
  	if deadline.NeedAdditionalReadDeadline(conn) {
  		conn = deadline.NewConn(conn)
  	}
 +	reloadGen := r.reloadGen.Load()
++	preSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	preDest := metadata.Destination
  	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
  	if err != nil {
  		return err
-@@ -160,16 +161,41 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+@@ -160,16 +167,53 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
  	}
  	metadata.RouteOutbound = selectedOutbound.Tag()
  	metadata.OutboundChain = chain
++	postSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
 +	matchMeta := metadata
++	matchMeta.Protocol = preSniff.protocol
++	matchMeta.Domain = preSniff.domain
++	matchMeta.Client = preSniff.client
 +	if matchMeta.RouteOriginalDestination.IsValid() {
 +		matchMeta.Destination = matchMeta.RouteOriginalDestination
 +		matchMeta.RouteOriginalDestination = M.Socksaddr{}
++	}
++	if !metadata.FakeIP && !preDest.IsDomain() && matchMeta.Destination.IsDomain() {
++		matchMeta.Destination = preDest
 +	}
 +	effectiveDest := metadata.Destination
  	for _, tracker := range r.trackers {
@@ -1864,6 +2161,7 @@ index 24befe3..c20f728 100644
 +	connCtx, cancelConn := context.WithCancel(ctx)
 +	removeActive, ok := r.registerActiveConn(reloadGen, &activeRouteConn{
 +		metadata:         matchMeta,
++		postSniff:        postSniff,
 +		effectiveDest:    effectiveDest,
 +		selectedOutbound: selectedOutbound,
 +		outboundChain:    chain,
@@ -1891,34 +2189,52 @@ index 24befe3..c20f728 100644
  	}
  	return nil
  }
-@@ -274,6 +300,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -274,6 +318,13 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
  	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
  		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
  	}
 +	reloadGen := r.reloadGen.Load()
++	preSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	preDest := metadata.Destination
  	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
  	if err != nil {
  		return err
-@@ -326,6 +353,12 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -326,6 +377,23 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
  	}
  	metadata.RouteOutbound = selectedOutbound.Tag()
  	metadata.OutboundChain = chain
++	postSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
 +	matchMeta := metadata
++	matchMeta.Protocol = preSniff.protocol
++	matchMeta.Domain = preSniff.domain
++	matchMeta.Client = preSniff.client
 +	if matchMeta.RouteOriginalDestination.IsValid() {
 +		matchMeta.Destination = matchMeta.RouteOriginalDestination
 +		matchMeta.RouteOriginalDestination = M.Socksaddr{}
++	}
++	if !metadata.FakeIP && !preDest.IsDomain() && matchMeta.Destination.IsDomain() {
++		matchMeta.Destination = preDest
 +	}
 +	effectiveDest := metadata.Destination
  	for _, tracker := range r.trackers {
  		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
  	}
-@@ -333,12 +366,31 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -333,12 +401,32 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
  		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
  	}
  	ctx = interrupt.ContextWithIsExternalConnection(ctx)
 +	connCtx, cancelConn := context.WithCancel(ctx)
 +	removeActive, ok := r.registerActiveConn(reloadGen, &activeRouteConn{
 +		metadata:         matchMeta,
++		postSniff:        postSniff,
 +		effectiveDest:    effectiveDest,
 +		selectedOutbound: selectedOutbound,
 +		outboundChain:    chain,
@@ -1946,7 +2262,7 @@ index 24befe3..c20f728 100644
  	}
  	return nil
  }
-@@ -348,11 +400,12 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -348,11 +436,18 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
  	metadata.PreMatch = true
  	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
  	packetDestination := metadata.Destination
@@ -1956,11 +2272,17 @@ index 24befe3..c20f728 100644
  		return continueResult
  	}
 -	for currentRuleIndex, currentRule := range r.rules {
++	preSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	preDest := metadata.Destination
 +	for currentRuleIndex, currentRule := range r.Rules() {
  		metadata.ResetRuleCache()
  		if !currentRule.Match(&metadata) {
  			continue
-@@ -410,11 +463,20 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -410,11 +505,20 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
  				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol)
  			}
  		case *R.RuleActionRouteOptions:
@@ -1974,7 +2296,7 @@ index 24befe3..c20f728 100644
 +			}
  			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
 -			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
-+			return r.preMatchFlow(ctx, reloadGen, &metadata, packetDestination, currentRule, action.Outbound)
++			return r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, currentRule, action.Outbound)
  		case *R.RuleActionBypass:
 +			if (action.OverrideAddress.IsValid() || action.OverridePort > 0) && !metadata.RouteOriginalDestination.IsValid() {
 +				metadata.RouteOriginalDestination = metadata.Destination
@@ -1982,33 +2304,33 @@ index 24befe3..c20f728 100644
  			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
  			if action.Outbound == "" {
  				if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
-@@ -423,9 +485,9 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -423,9 +527,9 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
  				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
  			}
  			if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
 -				return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
-+				return r.preMatchFlow(ctx, reloadGen, &metadata, packetDestination, currentRule, action.Outbound)
++				return r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, currentRule, action.Outbound)
  			}
 -			result := r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
-+			result := r.preMatchFlow(ctx, reloadGen, &metadata, packetDestination, currentRule, action.Outbound)
++			result := r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, currentRule, action.Outbound)
  			if result.Action != adapter.PreMatchFlow {
  				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
  			}
-@@ -455,7 +517,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -455,7 +559,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
  			return continueResult
  		}
  	}
 -	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
-+	return r.preMatchFlow(ctx, reloadGen, &metadata, packetDestination, nil, "")
++	return r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, nil, "")
  }
  
  func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R.RuleActionRouteOptions) {
-@@ -478,23 +540,23 @@ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R
+@@ -478,23 +582,23 @@ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R
  	}
  }
  
 -func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
-+func (r *Router) preMatchFlow(ctx context.Context, reloadGen uint64, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
++func (r *Router) preMatchFlow(ctx context.Context, reloadGen uint64, preSniff sniffSnapshot, preDest M.Socksaddr, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
  	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
 -	var outbound adapter.Outbound
 +	var selectedOutbound adapter.Outbound
@@ -2033,14 +2355,25 @@ index 24befe3..c20f728 100644
  	flowOutbound, isFlowOutbound := outbound.(adapter.FlowOutbound)
  	if !isFlowOutbound {
  		return continueResult
-@@ -546,10 +608,17 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
+@@ -546,10 +650,28 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
  	}
  	metadata.OutboundChain = chain
  	metadataCopy := *metadata
++	postSniff := sniffSnapshot{
++		protocol: metadataCopy.Protocol,
++		domain:   metadataCopy.Domain,
++		client:   metadataCopy.Client,
++	}
 +	matchMeta := metadataCopy
++	matchMeta.Protocol = preSniff.protocol
++	matchMeta.Domain = preSniff.domain
++	matchMeta.Client = preSniff.client
 +	if matchMeta.RouteOriginalDestination.IsValid() {
 +		matchMeta.Destination = matchMeta.RouteOriginalDestination
 +		matchMeta.RouteOriginalDestination = M.Socksaddr{}
++	}
++	if !metadataCopy.FakeIP && !preDest.IsDomain() && matchMeta.Destination.IsDomain() {
++		matchMeta.Destination = preDest
 +	}
 +	effectiveDest := metadataCopy.Destination
  	result.NewTracker = func() tun.FlowTracker {
@@ -2048,11 +2381,11 @@ index 24befe3..c20f728 100644
 -		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+2)
 +		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
  		flowTrackers = append(flowTrackers, newFlowLogger(ctx, r.logger, metadataCopy, outbound))
-+		flowTrackers = append(flowTrackers, newReloadFlowTracker(r, reloadGen, matchMeta, effectiveDest, selectedOutbound, chain))
++		flowTrackers = append(flowTrackers, newReloadFlowTracker(r, reloadGen, matchMeta, postSniff, effectiveDest, selectedOutbound, chain))
  		flowInterrupter := newFlowInterrupter(chain)
  		if flowInterrupter != nil {
  			flowTrackers = append(flowTrackers, flowInterrupter)
-@@ -629,7 +698,7 @@ func (r *Router) matchRule(
+@@ -629,7 +751,7 @@ func (r *Router) matchRule(
  	}
  
  match:
@@ -2062,19 +2395,20 @@ index 24befe3..c20f728 100644
  		if !currentRule.Match(metadata) {
  			continue
 diff --git a/route/router.go b/route/router.go
-index 0673dde..9a973e9 100644
+index 0673dde..856b9fc 100644
 --- a/route/router.go
 +++ b/route/router.go
-@@ -4,6 +4,8 @@ import (
+@@ -4,6 +4,9 @@ import (
  	"context"
  	"os"
  	"runtime"
++	"slices"
 +	"sync"
 +	"sync/atomic"
  	"time"
  
  	"github.com/sagernet/sing-box/adapter"
-@@ -15,7 +17,9 @@ import (
+@@ -15,7 +18,9 @@ import (
  	R "github.com/sagernet/sing-box/route/rule"
  	"github.com/sagernet/sing/common"
  	E "github.com/sagernet/sing/common/exceptions"
@@ -2084,12 +2418,19 @@ index 0673dde..9a973e9 100644
  	"github.com/sagernet/sing/contrab/freelru"
  	"github.com/sagernet/sing/contrab/maphash"
  	"github.com/sagernet/sing/service"
-@@ -24,6 +28,15 @@ import (
+@@ -24,6 +29,22 @@ import (
  
  var _ adapter.Router = (*Router)(nil)
  
++type sniffSnapshot struct {
++	protocol string
++	domain   string
++	client   string
++}
++
 +type activeRouteConn struct {
 +	metadata         adapter.InboundContext
++	postSniff        sniffSnapshot
 +	effectiveDest    M.Socksaddr
 +	selectedOutbound adapter.Outbound
 +	outboundChain    []adapter.Outbound
@@ -2100,7 +2441,7 @@ index 0673dde..9a973e9 100644
  type Router struct {
  	ctx               context.Context
  	logger            log.ContextLogger
-@@ -34,7 +47,10 @@ type Router struct {
+@@ -34,7 +55,10 @@ type Router struct {
  	connection        adapter.ConnectionManager
  	network           adapter.NetworkManager
  	httpClientManager adapter.HTTPClientManager
@@ -2112,7 +2453,7 @@ index 0673dde..9a973e9 100644
  	needFindProcess   bool
  	needFindNeighbor  bool
  	leaseFiles        []string
-@@ -50,7 +66,7 @@ type Router struct {
+@@ -50,7 +74,7 @@ type Router struct {
  }
  
  func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
@@ -2121,7 +2462,7 @@ index 0673dde..9a973e9 100644
  		ctx:               ctx,
  		logger:            logFactory.NewLogger("router"),
  		inbound:           service.FromContext[adapter.InboundManager](ctx),
-@@ -60,7 +76,6 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
+@@ -60,7 +84,6 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
  		connection:        service.FromContext[adapter.ConnectionManager](ctx),
  		network:           service.FromContext[adapter.NetworkManager](ctx),
  		httpClientManager: service.FromContext[adapter.HTTPClientManager](ctx),
@@ -2129,7 +2470,7 @@ index 0673dde..9a973e9 100644
  		ruleSetMap:        make(map[string]adapter.RuleSet),
  		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess,
  		needFindNeighbor:  hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
-@@ -68,20 +83,17 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
+@@ -68,20 +91,17 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
  		pauseManager:      service.FromContext[pause.Manager](ctx),
  		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
  	}
@@ -2157,7 +2498,7 @@ index 0673dde..9a973e9 100644
  	for i, options := range ruleSets {
  		for _, tag := range options.Tag {
  			if _, exists := r.ruleSetMap[tag]; exists {
-@@ -205,8 +217,16 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -205,8 +225,16 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  			r.processCache = processCache
  		}
  	case adapter.StartStatePostStart:
@@ -2176,7 +2517,7 @@ index 0673dde..9a973e9 100644
  			monitor.Start("initialize rule[", i, "]")
  			err := rule.Start()
  			monitor.Finish()
-@@ -233,7 +253,170 @@ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
+@@ -233,7 +261,193 @@ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
  }
  
  func (r *Router) Rules() []adapter.Rule {
@@ -2278,11 +2619,34 @@ index 0673dde..9a973e9 100644
 +		}
 +	}
 +	evalMeta := entry.metadata
++	sniffed := false
 +	var selectedRule adapter.Rule
 +	for _, currentRule := range r.Rules() {
 +		evalMeta.ResetRuleCache()
 +		if !currentRule.Match(&evalMeta) {
 +			continue
++		}
++		if sniffAction, isSniff := currentRule.Action().(*R.RuleActionSniff); isSniff && !sniffed {
++			if evalMeta.Protocol == "" && (entry.postSniff.protocol != "" || entry.postSniff.domain != "" || entry.postSniff.client != "") {
++				if len(sniffAction.SnifferNames) == 0 || slices.Contains(sniffAction.SnifferNames, entry.postSniff.protocol) {
++					sniffed = true
++					if entry.postSniff.protocol != "" {
++						evalMeta.Protocol = entry.postSniff.protocol
++					}
++					if entry.postSniff.domain != "" {
++						evalMeta.Domain = entry.postSniff.domain
++					}
++					if entry.postSniff.client != "" {
++						evalMeta.Client = entry.postSniff.client
++					}
++					if sniffAction.OverrideDestination && M.IsDomainName(evalMeta.Domain) {
++						evalMeta.Destination = M.Socksaddr{
++							Fqdn: evalMeta.Domain,
++							Port: evalMeta.Destination.Port,
++						}
++					}
++				}
++			}
 +		}
 +		var routeOptions *R.RuleActionRouteOptions
 +		switch action := currentRule.Action().(type) {

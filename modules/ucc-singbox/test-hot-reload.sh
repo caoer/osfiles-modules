@@ -726,7 +726,7 @@ assert_eq "$(jq -r '.applied' "$FC_DIR/out.json")" "639" "S11 applied highest re
 assert_contains "$(cat "$FC_DIR/err.log")" "coalesced 3 rev frames into rev 639" "S11 logged coalescing"
 pass "S11 (real fleetClient loop): 3 close rev frames coalesced into 1 update for highest rev (639)"
 
-# S11b (F1): fleetClient coalescing past max-wait deadline must NOT exit or spin
+# S11b-1 (F1): fleetClient coalescing past max-wait deadline must NOT exit or spin
 FC_F1A_DIR="$WORK_DIR/case-s11b-idle"
 mkdir -p "$FC_F1A_DIR"
 cat > "$FC_F1A_DIR/update-mock.sh" <<EOF_U1A
@@ -758,16 +758,23 @@ chmod +x "$FC_F1A_DIR/run-fc.sh"
   printf '{"rev": 4}\n'
   sleep 0.5
   printf '{"rev": 5}\n'
-  sleep 3
+  sleep 0.5
+  printf '{"rev": 6}\n'
+  sleep 2.5
   printf '{"rev": 99}\n'
 ) | timeout 15 "$FC_F1A_DIR/run-fc.sh" > "$FC_F1A_DIR/out.json" 2> "$FC_F1A_DIR/err.log" \
   || fail "S11b-1 (F1): fleetClient timed out or exited non-zero"
 F1A_REVS="$(jq -r '.applied' "$FC_F1A_DIR/out.json" | tr '\n' ' ' | sed 's/ *$//')"
-assert_eq "$(wc -l < "$FC_F1A_DIR/calls.log" | tr -d ' ')" "2" "S11b-1 update call count (first batch + rev 99)"
+F1A_FIRST="$(head -n 1 "$FC_F1A_DIR/out.json" | jq -r '.applied')"
+F1A_SECOND="$(sed -n '2p' "$FC_F1A_DIR/out.json" | jq -r '.applied')"
+assert_eq "$(wc -l < "$FC_F1A_DIR/calls.log" | tr -d ' ')" "3" "S11b-1 update call count (deadline split + rev 99)"
+[ "$F1A_FIRST" -lt 6 ] || fail "S11b-1: expected max-wait deadline to flush before rev 6, got first=$F1A_FIRST"
+assert_eq "$F1A_SECOND" "6" "S11b-1 burst tail rev 6 applied"
 assert_eq "$(tail -n 1 "$FC_F1A_DIR/out.json" | jq -r '.applied')" "99" "S11b-1 rev 99 applied after deadline + idle"
 pass "S11b-1 (F1): fleetClient survives max-wait deadline and applies later rev 99 (applied=[$F1A_REVS])"
 
-# S11b-2 (F1): frames queued right at/past max-wait deadline must drain without spinning
+# S11b-2 (F1, case C): frames already queued on stdin at the max-wait deadline
+# while the socket stays open must flush without spinning and drain the rest.
 FC_F1B_DIR="$WORK_DIR/case-s11b-queued"
 mkdir -p "$FC_F1B_DIR"
 cat > "$FC_F1B_DIR/update-mock.sh" <<EOF_U1B
@@ -784,26 +791,31 @@ set -u
 jq="\$(command -v jq)"
 say() { echo "test-fleet: \$*" >&2; }
 coalesce_sec=1
-coalesce_max_sec=1
+coalesce_max_sec=2
 res="$FC_F1B_DIR/res"
 $FC_F1B_LOOP
 EOF_FC1B
 chmod +x "$FC_F1B_DIR/run-fc.sh"
 (
-  printf '{"rev": 10}\n'
-  sleep 0.6
-  printf '{"rev": 11}\n'
-  sleep 0.6
-  printf '{"rev": 12}\n{"rev": 13}\n{"rev": 14}\n'
-  sleep 2
+  printf '{"rev": 1}\n'
+  sleep 0.7
+  printf '{"rev": 2}\n'
+  sleep 0.7
+  printf '{"rev": 3}\n'
+  sleep 0.7
+  printf '{"rev": 4}\n{"rev": 5}\n{"rev": 6}\n{"rev": 7}\n{"rev": 8}\n'
+  sleep 2.5
 ) | timeout 15 "$FC_F1B_DIR/run-fc.sh" > "$FC_F1B_DIR/out.json" 2> "$FC_F1B_DIR/err.log" \
-  || fail "S11b-2 (F1): fleetClient spun or timed out with frames queued at deadline"
+  || fail "S11b-2 (F1, case C): fleetClient spun or timed out with frames queued at deadline"
+F1B_REVS="$(jq -r '.applied' "$FC_F1B_DIR/out.json" | tr '\n' ' ' | sed 's/ *$//')"
 F1B_CALLS="$(wc -l < "$FC_F1B_DIR/calls.log" | tr -d ' ')"
-[ "$F1B_CALLS" -ge 1 ] || fail "S11b-2: expected at least 1 update call, got $F1B_CALLS"
-assert_eq "$(tail -n 1 "$FC_F1B_DIR/out.json" | jq -r '.applied')" "14" "S11b-2 highest queued rev 14 applied"
-pass "S11b-2 (F1): frames queued at max-wait deadline drain cleanly with zero spin (calls=$F1B_CALLS, final=14)"
+F1B_FIRST="$(head -n 1 "$FC_F1B_DIR/out.json" | jq -r '.applied')"
+assert_eq "$F1B_CALLS" "2" "S11b-2 (case C) update call count"
+[ "$F1B_FIRST" -lt 8 ] || fail "S11b-2 (case C): expected deadline flush before queued tail, got first=$F1B_FIRST"
+assert_eq "$(tail -n 1 "$FC_F1B_DIR/out.json" | jq -r '.applied')" "8" "S11b-2 (case C) queued tail rev 8 applied"
+pass "S11b-2 (F1, case C): frames queued at max-wait deadline drain cleanly with zero spin (applied=[$F1B_REVS])"
 
-# S11c (F2): fleetCoalesceSeconds = 0 applies every frame without exiting after the first
+# S11c (F2): fleetCoalesceSeconds = 0 applies every frame (spaced & back-to-back) without exiting after the first
 FC_F2_DIR="$WORK_DIR/case-s11c-zero"
 mkdir -p "$FC_F2_DIR"
 cat > "$FC_F2_DIR/update-mock.sh" <<EOF_U2
@@ -828,12 +840,12 @@ chmod +x "$FC_F2_DIR/run-fc.sh"
 (
   printf '{"rev": 20}\n'
   sleep 1
-  printf '{"rev": 21}\n'
+  printf '{"rev": 21}\n{"rev": 22}\n'
 ) | timeout 15 "$FC_F2_DIR/run-fc.sh" > "$FC_F2_DIR/out.json" 2> "$FC_F2_DIR/err.log" \
   || fail "S11c (F2): fleetClient with coalesce_sec=0 failed"
-assert_eq "$(wc -l < "$FC_F2_DIR/calls.log" | tr -d ' ')" "2" "S11c update call count for 2 frames 1s apart"
-assert_eq "$(jq -r '.applied' "$FC_F2_DIR/out.json" | tr '\n' ',')" "20,21," "S11c applied both revs 20 and 21"
-pass "S11c (F2): fleetCoalesceSeconds=0 applies each frame without premature exit (20, 21)"
+assert_eq "$(wc -l < "$FC_F2_DIR/calls.log" | tr -d ' ')" "3" "S11c update call count for 3 frames with coalesce_sec=0"
+assert_eq "$(jq -r '.applied' "$FC_F2_DIR/out.json" | tr '\n' ',')" "20,21,22," "S11c applied all revs 20, 21, 22"
+pass "S11c (F2): fleetCoalesceSeconds=0 applies each frame without premature exit (20, 21, 22)"
 
 # ── G4: Claude 0-diff repo check (works on feature branch AND merged main) ───
 if git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
