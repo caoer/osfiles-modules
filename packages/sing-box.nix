@@ -62,6 +62,10 @@ let
       hash = "sha256-Xu2lsqcGdKdRTEcWwIX6EFuEd87ImnWGI4Vp10aO37Y=";
     };
 
+    patches = [
+      ./sing-box-inplace-reload.patch
+    ];
+
     vendorHash = "sha256-O18+Y7wlcSUFRo54jC4Ogb8AtnPuLG7rPhzIDCC6sjU=";
 
     subPackages = [ "cmd/sing-box" ];

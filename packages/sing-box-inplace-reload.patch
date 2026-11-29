@@ -1,0 +1,2726 @@
+diff --git a/adapter/lifecycle.go b/adapter/lifecycle.go
+index 1e9922e..49a908a 100644
+--- a/adapter/lifecycle.go
++++ b/adapter/lifecycle.go
+@@ -82,6 +82,23 @@ func (s *Scope) Context() context.Context {
+ 	return s.ctx
+ }
+ 
++func (s *Scope) NewChild() *Scope {
++	return NewScope(s.ctx, s.logger)
++}
++
++func (s *Scope) StartIn(name string, component Lifecycle, stage StartStage, child *Scope) error {
++	done := LogElapsed(s.logger, stage, " ", name)
++	monitor := taskmonitor.New(s.logger, C.StartTimeout)
++	monitor.Start(stage, " ", name)
++	err := component.Start(stage, child)
++	monitor.Finish()
++	done()
++	if err != nil {
++		return E.Cause(err, stage, " ", name)
++	}
++	return nil
++}
++
+ func (s *Scope) Add(cleanup func() error) {
+ 	s.access.Lock()
+ 	s.cleanups = append(s.cleanups, cleanup)
+diff --git a/adapter/outbound/manager.go b/adapter/outbound/manager.go
+index fd61636..9218bd2 100644
+--- a/adapter/outbound/manager.go
++++ b/adapter/outbound/manager.go
+@@ -2,7 +2,9 @@ package outbound
+ 
+ import (
+ 	"context"
++	"maps"
+ 	"os"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 
+@@ -23,6 +25,8 @@ type Manager struct {
+ 	outboundByTag           map[string]adapter.Outbound
+ 	defaultOutbound         adapter.Outbound
+ 	defaultOutboundFallback func() (adapter.Outbound, error)
++	scope                   *adapter.Scope
++	scopes                  map[adapter.Outbound]*adapter.Scope
+ }
+ 
+ func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *Manager {
+@@ -31,6 +35,7 @@ func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointMana
+ 		endpoint:      endpoint,
+ 		defaultTag:    defaultTag,
+ 		outboundByTag: make(map[string]adapter.Outbound),
++		scopes:        make(map[adapter.Outbound]*adapter.Scope),
+ 	}
+ }
+ 
+@@ -38,9 +43,58 @@ func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, e
+ 	m.defaultOutboundFallback = defaultOutboundFallback
+ }
+ 
++func (m *Manager) closeAll() error {
++	m.access.Lock()
++	outbounds := m.outbounds
++	scopes := m.scopes
++	m.scopes = make(map[adapter.Outbound]*adapter.Scope)
++	m.access.Unlock()
++	var err error
++	for _, ob := range slices.Backward(outbounds) {
++		if sc, ok := scopes[ob]; ok {
++			delete(scopes, ob)
++			err = E.Append(err, sc.Close(), func(e error) error {
++				return E.Cause(e, "close outbound/", ob.Type(), "[", ob.Tag(), "]")
++			})
++		}
++	}
++	for ob, sc := range scopes {
++		err = E.Append(err, sc.Close(), func(e error) error {
++			return E.Cause(e, "close outbound/", ob.Type(), "[", ob.Tag(), "]")
++		})
++	}
++	return err
++}
++
++func (m *Manager) scopeFor(ob adapter.Outbound) *adapter.Scope {
++	m.access.Lock()
++	defer m.access.Unlock()
++	sc, ok := m.scopes[ob]
++	if !ok {
++		sc = m.scope.NewChild()
++		m.scopes[ob] = sc
++	}
++	return sc
++}
++
++func (m *Manager) startOutbound(ob adapter.Outbound, stage adapter.StartStage) error {
++	lifecycle, isLifecycle := ob.(adapter.Lifecycle)
++	if !isLifecycle {
++		return nil
++	}
++	sc := m.scopeFor(ob)
++	name := "outbound/" + ob.Type() + "[" + ob.Tag() + "]"
++	return m.scope.StartIn(name, lifecycle, stage, sc)
++}
++
+ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	m.access.Lock()
+ 	if stage == adapter.StartStateInitialize {
++		m.scope = scope
++		if m.scopes == nil {
++			m.scopes = make(map[adapter.Outbound]*adapter.Scope)
++		}
++		scope.Add(m.closeAll)
+ 		if m.defaultTag != "" && m.defaultOutbound == nil {
+ 			defaultEndpoint, loaded := m.endpoint.Get(m.defaultTag)
+ 			if !loaded {
+@@ -55,7 +109,7 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 				m.access.Unlock()
+ 				return E.Cause(err, "create direct outbound for fallback")
+ 			}
+-			m.outbounds = append(m.outbounds, directOutbound)
++			m.outbounds = append(slices.Clone(m.outbounds), directOutbound)
+ 			m.outboundByTag[directOutbound.Tag()] = directOutbound
+ 			m.defaultOutbound = directOutbound
+ 		}
+@@ -63,24 +117,31 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	outbounds := m.outbounds
+ 	m.access.Unlock()
+ 	if stage == adapter.StartStateStart {
+-		return m.startOutbounds(scope, append(outbounds, common.Map(m.endpoint.Endpoints(), func(it adapter.Endpoint) adapter.Outbound { return it })...))
+-	}
+-	for _, outbound := range outbounds {
+-		lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
+-		if !isLifecycle {
+-			continue
++		all := make([]adapter.Outbound, 0, len(outbounds)+len(m.endpoint.Endpoints()))
++		all = append(all, outbounds...)
++		for _, ep := range m.endpoint.Endpoints() {
++			all = append(all, ep)
+ 		}
+-		name := "outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
+-		err := scope.Start(name, lifecycle, stage)
+-		if err != nil {
++		return m.startOutbounds(all, nil)
++	}
++	for _, ob := range outbounds {
++		if err := m.startOutbound(ob, stage); err != nil {
+ 			return err
+ 		}
+ 	}
+ 	return nil
+ }
+ 
+-func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbound) error {
+-	started := make(map[string]bool)
++func (m *Manager) startOutbounds(outbounds []adapter.Outbound, preStarted map[string]bool) error {
++	return m.startOutboundsWith(outbounds, preStarted, m.startOutbound)
++}
++
++func (m *Manager) startOutboundsWith(outbounds []adapter.Outbound, preStarted map[string]bool, startFn func(adapter.Outbound, adapter.StartStage) error) error {
++	started := make(map[string]bool, len(outbounds)+len(preStarted))
++	for tag := range preStarted {
++		started[tag] = true
++	}
++	startedCount := 0
+ 	for {
+ 		canContinue := false
+ 	startOne:
+@@ -96,25 +157,20 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
+ 				}
+ 			}
+ 			started[outboundTag] = true
++			startedCount++
+ 			canContinue = true
+-			if endpoint, isEndpoint := outboundToStart.(adapter.Endpoint); isEndpoint {
++			if endpoint, isEndpoint := m.endpoint.Get(outboundTag); isEndpoint && adapter.Outbound(endpoint) == outboundToStart {
+ 				err := m.endpoint.StartEndpoint(endpoint)
+ 				if err != nil {
+ 					return err
+ 				}
+ 				continue
+ 			}
+-			lifecycle, isLifecycle := outboundToStart.(adapter.Lifecycle)
+-			if !isLifecycle {
+-				continue
+-			}
+-			name := "outbound/" + outboundToStart.Type() + "[" + outboundTag + "]"
+-			err := scope.Start(name, lifecycle, adapter.StartStateStart)
+-			if err != nil {
++			if err := startFn(outboundToStart, adapter.StartStateStart); err != nil {
+ 				return err
+ 			}
+ 		}
+-		if len(started) == len(outbounds) {
++		if startedCount == len(outbounds) {
+ 			break
+ 		}
+ 		if canContinue {
+@@ -166,6 +222,12 @@ func (m *Manager) Default() adapter.Outbound {
+ 	return m.defaultOutbound
+ }
+ 
++func (m *Manager) DefaultTag() string {
++	m.access.RLock()
++	defer m.access.RUnlock()
++	return m.defaultTag
++}
++
+ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, inboundType string, options any) error {
+ 	if tag == "" {
+ 		return os.ErrInvalid
+@@ -180,10 +242,209 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
+ 	if loaded {
+ 		return E.New("duplicate outbound tag: ", tag)
+ 	}
+-	m.outbounds = append(m.outbounds, outbound)
++	m.outbounds = append(slices.Clone(m.outbounds), outbound)
+ 	m.outboundByTag[tag] = outbound
+ 	if tag == m.defaultTag || (m.defaultTag == "" && m.defaultOutbound == nil) {
+ 		m.defaultOutbound = outbound
+ 	}
+ 	return nil
+ }
++
++func (m *Manager) Instantiate(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) (adapter.Outbound, error) {
++	if tag == "" {
++		return nil, os.ErrInvalid
++	}
++	return m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
++}
++
++var _ adapter.OutboundManager = (*StagedView)(nil)
++
++// StagedView exposes newly instantiated outbounds to each other during
++// ApplyDiff lifecycle startup without publishing them to live callers on
++// Manager until all start stages succeed.
++type StagedView struct {
++	parent    *Manager
++	access    sync.RWMutex
++	staged    map[string]adapter.Outbound
++	committed bool
++}
++
++func (m *Manager) NewStagedView() *StagedView {
++	return &StagedView{
++		parent: m,
++		staged: make(map[string]adapter.Outbound),
++	}
++}
++
++func (v *StagedView) Add(tag string, ob adapter.Outbound) {
++	v.access.Lock()
++	if !v.committed && v.staged != nil {
++		v.staged[tag] = ob
++	}
++	v.access.Unlock()
++}
++
++func (v *StagedView) Commit() {
++	v.access.Lock()
++	v.committed = true
++	v.staged = nil
++	v.access.Unlock()
++}
++
++func (v *StagedView) Abort() {
++	v.access.Lock()
++	v.staged = nil
++	v.access.Unlock()
++}
++
++func (v *StagedView) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	return v.parent.Start(stage, scope)
++}
++
++func (v *StagedView) Outbounds() []adapter.Outbound {
++	return v.parent.Outbounds()
++}
++
++func (v *StagedView) Outbound(tag string) (adapter.Outbound, bool) {
++	v.access.RLock()
++	if !v.committed && v.staged != nil {
++		if ob, ok := v.staged[tag]; ok {
++			v.access.RUnlock()
++			return ob, true
++		}
++	}
++	v.access.RUnlock()
++	return v.parent.Outbound(tag)
++}
++
++func (v *StagedView) Default() adapter.Outbound {
++	return v.parent.Default()
++}
++
++func (v *StagedView) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
++	return v.parent.Create(ctx, router, logger, tag, outboundType, options)
++}
++
++// ApplyDiff starts dirtyNew outbounds in dependency order inside private child
++// scopes and publishes them into Manager only after all start stages succeed.
++// Live callers never observe unstarted outbounds, and a start failure leaves
++// Manager state untouched. On success it returns the old scopes of replaced
++// outbounds (to be closed after routing rules swap) and a rollback function
++// that restores each replaced outbound's exact scope by identity.
++func (m *Manager) ApplyDiff(ordered []adapter.Outbound, dirtyNew []adapter.Outbound, keptTags map[string]bool, staged *StagedView) ([]*adapter.Scope, func(), error) {
++	newScopes := make(map[adapter.Outbound]*adapter.Scope, len(dirtyNew))
++	for _, ob := range dirtyNew {
++		if _, isLifecycle := ob.(adapter.Lifecycle); isLifecycle {
++			newScopes[ob] = m.scope.NewChild()
++		}
++	}
++	closeNewScopes := func() {
++		for _, ob := range slices.Backward(dirtyNew) {
++			if sc, ok := newScopes[ob]; ok {
++				_ = sc.Close()
++			}
++		}
++	}
++	startStaged := func(ob adapter.Outbound, stage adapter.StartStage) error {
++		lifecycle, isLifecycle := ob.(adapter.Lifecycle)
++		if !isLifecycle {
++			return nil
++		}
++		name := "outbound/" + ob.Type() + "[" + ob.Tag() + "]"
++		return m.scope.StartIn(name, lifecycle, stage, newScopes[ob])
++	}
++
++	preStarted := make(map[string]bool, len(keptTags)+len(m.endpoint.Endpoints()))
++	for tag := range keptTags {
++		preStarted[tag] = true
++	}
++	for _, ep := range m.endpoint.Endpoints() {
++		preStarted[ep.Tag()] = true
++	}
++
++	failStart := func(err error) ([]*adapter.Scope, func(), error) {
++		closeNewScopes()
++		if staged != nil {
++			staged.Abort()
++		}
++		return nil, nil, err
++	}
++
++	for _, ob := range dirtyNew {
++		if err := startStaged(ob, adapter.StartStateInitialize); err != nil {
++			return failStart(err)
++		}
++	}
++	if err := m.startOutboundsWith(dirtyNew, preStarted, startStaged); err != nil {
++		return failStart(err)
++	}
++	for _, ob := range dirtyNew {
++		if err := startStaged(ob, adapter.StartStatePostStart); err != nil {
++			return failStart(err)
++		}
++	}
++	for _, ob := range dirtyNew {
++		if err := startStaged(ob, adapter.StartStateStarted); err != nil {
++			return failStart(err)
++		}
++	}
++
++	nextOutbounds := slices.Clone(ordered)
++	m.access.Lock()
++	prevOutbounds := m.outbounds
++	prevByTag := maps.Clone(m.outboundByTag)
++	replacedByOld := make(map[adapter.Outbound]*adapter.Scope)
++	replacedScopes := make([]*adapter.Scope, 0)
++	for _, ob := range dirtyNew {
++		if old, exists := m.outboundByTag[ob.Tag()]; exists {
++			if sc, ok := m.scopes[old]; ok {
++				replacedByOld[old] = sc
++				replacedScopes = append(replacedScopes, sc)
++				delete(m.scopes, old)
++			}
++		}
++		m.outboundByTag[ob.Tag()] = ob
++		if sc, ok := newScopes[ob]; ok {
++			m.scopes[ob] = sc
++		}
++	}
++	m.outbounds = nextOutbounds
++	m.access.Unlock()
++	if staged != nil {
++		staged.Commit()
++	}
++
++	rollback := func() {
++		m.access.Lock()
++		m.outboundByTag = prevByTag
++		m.outbounds = prevOutbounds
++		for _, ob := range dirtyNew {
++			delete(m.scopes, ob)
++		}
++		for old, sc := range replacedByOld {
++			m.scopes[old] = sc
++		}
++		m.access.Unlock()
++		closeNewScopes()
++	}
++
++	return replacedScopes, rollback, nil
++}
++
++// RemoveTags removes deleted outbound tags from outboundByTag and detaches
++// their scopes for the caller to close after routing rules have swapped.
++func (m *Manager) RemoveTags(removedTags []string) []*adapter.Scope {
++	m.access.Lock()
++	defer m.access.Unlock()
++	scopes := make([]*adapter.Scope, 0, len(removedTags))
++	for _, tag := range removedTags {
++		if old, ok := m.outboundByTag[tag]; ok {
++			delete(m.outboundByTag, tag)
++			if sc, hasScope := m.scopes[old]; hasScope {
++				delete(m.scopes, old)
++				scopes = append(scopes, sc)
++			}
++		}
++	}
++	return scopes
++}
+diff --git a/adapter/outbound/manager_reload_test.go b/adapter/outbound/manager_reload_test.go
+new file mode 100644
+index 0000000..658e1ed
+--- /dev/null
++++ b/adapter/outbound/manager_reload_test.go
+@@ -0,0 +1,284 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync/atomic"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type stubEndpointManager struct{}
++
++func (stubEndpointManager) Start(adapter.StartStage, *adapter.Scope) error { return nil }
++func (stubEndpointManager) Endpoints() []adapter.Endpoint                  { return nil }
++func (stubEndpointManager) Get(string) (adapter.Endpoint, bool)            { return nil, false }
++func (stubEndpointManager) Create(context.Context, adapter.Router, log.ContextLogger, string, string, any) error {
++	return nil
++}
++func (stubEndpointManager) StartEndpoint(adapter.Endpoint) error { return nil }
++
++// statelessOutbound implements adapter.Outbound without adapter.Lifecycle
++// (like protocol/socks and protocol/block), so Manager never allocates a scope for it.
++type statelessOutbound struct {
++	Adapter
++}
++
++func newStatelessOutbound(tag string) *statelessOutbound {
++	return &statelessOutbound{
++		Adapter: NewAdapter("socks", tag, []string{N.NetworkTCP}, nil),
++	}
++}
++
++func (o *statelessOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return nil, errors.New("not implemented")
++}
++
++func (o *statelessOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("not implemented")
++}
++
++// lifecycleOutbound implements adapter.Outbound + adapter.Lifecycle so Manager
++// allocates a child scope and records cleanups for it.
++type lifecycleOutbound struct {
++	Adapter
++	onStart func(stage adapter.StartStage, scope *adapter.Scope) error
++	closed  atomic.Int32
++}
++
++func newLifecycleOutbound(tag string, deps []string, onStart func(adapter.StartStage, *adapter.Scope) error) *lifecycleOutbound {
++	return &lifecycleOutbound{
++		Adapter: NewAdapter("shadowsocks", tag, []string{N.NetworkTCP}, deps),
++		onStart: onStart,
++	}
++}
++
++func (o *lifecycleOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return nil, errors.New("not implemented")
++}
++
++func (o *lifecycleOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("not implemented")
++}
++
++func (o *lifecycleOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage == adapter.StartStateInitialize {
++		scope.Add(func() error {
++			o.closed.Add(1)
++			return nil
++		})
++	}
++	if o.onStart != nil {
++		return o.onStart(stage, scope)
++	}
++	return nil
++}
++
++func newTestManager(t *testing.T, initial ...adapter.Outbound) *Manager {
++	t.Helper()
++	m := NewManager(nil, stubEndpointManager{}, initial[0].Tag())
++	for _, ob := range initial {
++		m.outbounds = append(m.outbounds, ob)
++		m.outboundByTag[ob.Tag()] = ob
++		if ob.Tag() == m.defaultTag {
++			m.defaultOutbound = ob
++		}
++	}
++	scope := adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
++	for _, stage := range adapter.ListStartStages {
++		if err := m.Start(stage, scope); err != nil {
++			t.Fatalf("manager.Start(%s): %v", stage, err)
++		}
++	}
++	return m
++}
++
++// F4: ApplyDiff must not publish dirtyNew outbounds into outboundByTag before
++// all start stages succeed, and a start failure must leave Manager untouched.
++func TestApplyDiffF4DoesNotPublishBeforeStart(t *testing.T) {
++	oldDirect := newStatelessOutbound("direct")
++	oldA := newLifecycleOutbound("exit-a", nil, nil)
++	m := newTestManager(t, oldDirect, oldA)
++	defer func() { _ = m.closeAll() }()
++
++	staged := m.NewStagedView()
++	var sawOldDuringStart, sawStagedDuringStart, sawNoNewBDuringStart atomic.Bool
++
++	newA := newLifecycleOutbound("exit-a", nil, func(stage adapter.StartStage, _ *adapter.Scope) error {
++		if stage == adapter.StartStateStart {
++			if live, ok := m.Outbound("exit-a"); ok && live == oldA {
++				sawOldDuringStart.Store(true)
++			}
++			if sv, ok := staged.Outbound("exit-a"); ok && sv == nil {
++				t.Errorf("staged.Outbound(exit-a) returned nil")
++			} else if ok && sv != oldA {
++				sawStagedDuringStart.Store(true)
++			}
++			if _, ok := m.Outbound("exit-b"); !ok {
++				sawNoNewBDuringStart.Store(true)
++			}
++		}
++		return nil
++	})
++	newB := newLifecycleOutbound("exit-b", []string{"exit-a"}, func(stage adapter.StartStage, _ *adapter.Scope) error {
++		if stage == adapter.StartStateStart {
++			// Verify live Manager still hides both newA and newB while starting.
++			if live, ok := m.Outbound("exit-a"); !ok || live != oldA {
++				t.Errorf("live Manager exposed unstarted exit-a during exit-b Start")
++			}
++			if _, ok := m.Outbound("exit-b"); ok {
++				t.Errorf("live Manager exposed unstarted exit-b during exit-b Start")
++			}
++		}
++		if stage == adapter.StartStatePostStart {
++			return errors.New("simulated post-start failure")
++		}
++		return nil
++	})
++	staged.Add("exit-a", newA)
++	staged.Add("exit-b", newB)
++
++	_, _, err := m.ApplyDiff(
++		[]adapter.Outbound{oldDirect, newA, newB},
++		[]adapter.Outbound{newA, newB},
++		map[string]bool{"direct": true},
++		staged,
++	)
++	if err == nil {
++		t.Fatal("expected ApplyDiff to fail on exit-b PostStart, got nil")
++	}
++	if !sawOldDuringStart.Load() {
++		t.Fatalf("Manager did not keep oldA visible during newA Start (err=%v)", err)
++	}
++	if !sawStagedDuringStart.Load() {
++		t.Fatal("StagedView did not expose newA to dirty outbounds during Start")
++	}
++	if !sawNoNewBDuringStart.Load() {
++		t.Fatal("Manager exposed newB before Start completed")
++	}
++	if live, ok := m.Outbound("exit-a"); !ok || live != oldA {
++		t.Fatalf("after failed ApplyDiff, exit-a should remain oldA, got %v (ok=%v)", live, ok)
++	}
++	if _, ok := m.Outbound("exit-b"); ok {
++		t.Fatal("after failed ApplyDiff, exit-b should not exist in Manager")
++	}
++	if newA.closed.Load() != 1 {
++		t.Fatalf("expected newA cleanup to run once on start failure, got %d", newA.closed.Load())
++	}
++	if oldA.closed.Load() != 0 {
++		t.Fatalf("expected oldA cleanup NOT to run on start failure, got %d", oldA.closed.Load())
++	}
++
++	// Now succeed and confirm atomic publication only after start finishes.
++	stagedOK := m.NewStagedView()
++	var sawOldBeforePublish atomic.Bool
++	newA2 := newLifecycleOutbound("exit-a", nil, func(stage adapter.StartStage, _ *adapter.Scope) error {
++		if stage == adapter.StartStateStarted {
++			if live, ok := m.Outbound("exit-a"); ok && live == oldA {
++				sawOldBeforePublish.Store(true)
++			}
++		}
++		return nil
++	})
++	stagedOK.Add("exit-a", newA2)
++
++	replaced, _, err := m.ApplyDiff(
++		[]adapter.Outbound{oldDirect, newA2},
++		[]adapter.Outbound{newA2},
++		map[string]bool{"direct": true},
++		stagedOK,
++	)
++	if err != nil {
++		t.Fatalf("ApplyDiff succeed case failed: %v", err)
++	}
++	if !sawOldBeforePublish.Load() {
++		t.Fatal("Manager published newA2 before StartStateStarted finished")
++	}
++	if live, ok := m.Outbound("exit-a"); !ok || live != newA2 {
++		t.Fatalf("after successful ApplyDiff, exit-a should be newA2, got %v", live)
++	}
++	if len(replaced) != 1 {
++		t.Fatalf("expected 1 replaced scope, got %d", len(replaced))
++	}
++	for _, sc := range replaced {
++		_ = sc.Close()
++	}
++	if oldA.closed.Load() != 1 {
++		t.Fatalf("expected oldA cleanup to run once after closing replaced scopes, got %d", oldA.closed.Load())
++	}
++}
++
++// F5: When a replaced outbound has no scope (e.g. socks/block) and another
++// replaced outbound has a scope (e.g. shadowsocks), rollback must restore each
++// scope to its own outbound by pointer identity, never by slice index.
++func TestApplyDiffF5RollbackRestoresScopesByIdentity(t *testing.T) {
++	oldDirect := newStatelessOutbound("direct")
++	oldSocks := newStatelessOutbound("socks-0")
++	oldSS := newLifecycleOutbound("ss-1", nil, nil)
++	m := newTestManager(t, oldDirect, oldSocks, oldSS)
++
++	m.access.RLock()
++	if _, hasSocksScope := m.scopes[oldSocks]; hasSocksScope {
++		m.access.RUnlock()
++		t.Fatal("stateless oldSocks should not have a scope before ApplyDiff")
++	}
++	origSSScope, hasSSScope := m.scopes[oldSS]
++	m.access.RUnlock()
++	if !hasSSScope || origSSScope == nil {
++		t.Fatal("lifecycle oldSS should have a scope before ApplyDiff")
++	}
++
++	newSocks := newStatelessOutbound("socks-0")
++	newSS := newLifecycleOutbound("ss-1", nil, nil)
++	staged := m.NewStagedView()
++	staged.Add("socks-0", newSocks)
++	staged.Add("ss-1", newSS)
++
++	_, rollback, err := m.ApplyDiff(
++		[]adapter.Outbound{oldDirect, newSocks, newSS},
++		[]adapter.Outbound{newSocks, newSS},
++		map[string]bool{"direct": true},
++		staged,
++	)
++	if err != nil {
++		t.Fatalf("ApplyDiff failed: %v", err)
++	}
++
++	// Trigger rollback (as happens if SwapRules fails after ApplyDiff).
++	rollback()
++
++	m.access.RLock()
++	socksScopeAfter, socksHasScope := m.scopes[oldSocks]
++	ssScopeAfter, ssHasScope := m.scopes[oldSS]
++	_, newSSHasScope := m.scopes[newSS]
++	m.access.RUnlock()
++
++	if socksHasScope || socksScopeAfter != nil {
++		t.Fatalf("F5 regression: stateless oldSocks stole a scope on rollback (%v)", socksScopeAfter)
++	}
++	if !ssHasScope || ssScopeAfter != origSSScope {
++		t.Fatalf("F5 regression: oldSS lost its original scope on rollback (got %v, want %v)", ssScopeAfter, origSSScope)
++	}
++	if newSSHasScope {
++		t.Fatal("rolled-back newSS still has an entry in m.scopes")
++	}
++	if newSS.closed.Load() != 1 {
++		t.Fatalf("expected rolled-back newSS cleanup to run once, got %d", newSS.closed.Load())
++	}
++	if oldSS.closed.Load() != 0 {
++		t.Fatalf("expected restored oldSS NOT to be closed during rollback, got %d", oldSS.closed.Load())
++	}
++
++	// Closing the manager must cleanly close oldSS exactly once via its restored scope.
++	if err := m.closeAll(); err != nil {
++		t.Fatalf("m.closeAll(): %v", err)
++	}
++	if oldSS.closed.Load() != 1 {
++		t.Fatalf("expected oldSS cleanup to run once on closeAll, got %d", oldSS.closed.Load())
++	}
++}
+diff --git a/box_reload.go b/box_reload.go
+new file mode 100644
+index 0000000..575bad6
+--- /dev/null
++++ b/box_reload.go
+@@ -0,0 +1,438 @@
++package box
++
++import (
++	"bytes"
++	"context"
++	"net/netip"
++	"slices"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/clashmode"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/route"
++	"github.com/sagernet/sing/common"
++	E "github.com/sagernet/sing/common/exceptions"
++	F "github.com/sagernet/sing/common/format"
++	"github.com/sagernet/sing/common/json"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++// testAfterPrepareRules is an optional test hook invoked after PrepareRules
++// and before ApplyDiff/SwapRules so unit tests can inject a rule whose Start
++// blocks and fails mid-reload.
++var testAfterPrepareRules func([]adapter.Rule) []adapter.Rule
++
++func outboundTagFor(index int, ob option.Outbound) string {
++	if ob.Tag != "" {
++		return ob.Tag
++	}
++	return F.ToString(index)
++}
++
++func structuralOptionsJSON(ctx context.Context, options option.Options) ([]byte, error) {
++	clone := options
++	clone.RawMessage = nil
++	clone.CommentsSet = nil
++	clone.Outbounds = nil
++	if clone.Route != nil {
++		routeCopy := *clone.Route
++		routeCopy.Rules = nil
++		clone.Route = &routeCopy
++	}
++	return json.MarshalContext(ctx, clone)
++}
++
++func collectRuleOutboundTags(rules []option.Rule) []string {
++	var tags []string
++	for _, r := range rules {
++		var action option.RuleAction
++		switch r.Type {
++		case C.RuleTypeDefault:
++			action = r.DefaultOptions.RuleAction
++		case C.RuleTypeLogical:
++			action = r.LogicalOptions.RuleAction
++		}
++		switch action.Action {
++		case C.RuleActionTypeRoute:
++			if action.RouteOptions.Outbound != "" {
++				tags = append(tags, action.RouteOptions.Outbound)
++			}
++		case C.RuleActionTypeBypass:
++			if action.BypassOptions.Outbound != "" {
++				tags = append(tags, action.BypassOptions.Outbound)
++			}
++		}
++	}
++	return tags
++}
++
++func isTCPFlowOutbound(ob adapter.Outbound) bool {
++	flowOb, ok := ob.(adapter.FlowOutbound)
++	return ok && flowOb.PreMatchFlow(N.NetworkTCP, netip.Addr{}) == adapter.PreMatchFlow
++}
++
++// ReloadRoutesAndOutbounds applies a route.rules and/or outbounds-only config
++// update in place without closing inbounds (including TUN devices) or touching
++// unchanged outbounds. It returns (true, nil) when applied in place,
++// (false, nil) when a structural change requires a full Box restart, or
++// (false, err) when the new config is invalid (leaving the running Box intact).
++func (s *Box) ReloadRoutesAndOutbounds(oldOptions, newOptions option.Options) (bool, error) {
++	startTime := time.Now()
++	ctx := s.scope.Context()
++
++	oldStruct, err := structuralOptionsJSON(ctx, oldOptions)
++	if err != nil {
++		return false, nil
++	}
++	newStruct, err := structuralOptionsJSON(ctx, newOptions)
++	if err != nil {
++		return false, nil
++	}
++	if !bytes.Equal(oldStruct, newStruct) {
++		return false, nil
++	}
++
++	if !slices.Equal(clashmode.CalculateModeList(oldOptions), clashmode.CalculateModeList(newOptions)) {
++		return false, nil
++	}
++
++	var newRules []option.Rule
++	if newOptions.Route != nil {
++		newRules = newOptions.Route.Rules
++	}
++	needProcess, needNeighbor, needWIFI := route.RulesNeedFeatures(newRules)
++	if (needProcess && !s.router.NeedFindProcess()) ||
++		(needNeighbor && !s.router.NeedFindNeighbor()) ||
++		(needWIFI && !s.network.NeedWIFIState()) {
++		return false, nil
++	}
++
++	// Build canonical JSON maps for old and new outbounds keyed by tag.
++	oldJSON := make(map[string][]byte, len(oldOptions.Outbounds))
++	for i, ob := range oldOptions.Outbounds {
++		tag := outboundTagFor(i, ob)
++		raw, marshalErr := json.MarshalContext(ctx, &ob)
++		if marshalErr != nil {
++			return false, nil
++		}
++		oldJSON[tag] = raw
++	}
++
++	newJSON := make(map[string][]byte, len(newOptions.Outbounds))
++	newOrder := make([]string, 0, len(newOptions.Outbounds))
++	newByTag := make(map[string]option.Outbound, len(newOptions.Outbounds))
++	for i, ob := range newOptions.Outbounds {
++		tag := outboundTagFor(i, ob)
++		if _, dup := newByTag[tag]; dup {
++			return false, E.New("duplicate outbound tag: ", tag)
++		}
++		raw, marshalErr := json.MarshalContext(ctx, &ob)
++		if marshalErr != nil {
++			return false, nil
++		}
++		newJSON[tag] = raw
++		newOrder = append(newOrder, tag)
++		newByTag[tag] = ob
++	}
++
++	// Compute initial dirty set (added, changed, removed).
++	dirty := make(map[string]bool)
++	addedCount := 0
++	changedCount := 0
++	var removedTags []string
++	for tag, raw := range newJSON {
++		prev, existed := oldJSON[tag]
++		if !existed {
++			dirty[tag] = true
++			addedCount++
++		} else if !bytes.Equal(prev, raw) {
++			dirty[tag] = true
++			changedCount++
++		}
++	}
++	for tag := range oldJSON {
++		if _, exists := newJSON[tag]; !exists {
++			dirty[tag] = true
++			removedTags = append(removedTags, tag)
++		}
++	}
++
++	// Propagate dirty transitively to any kept outbound that depends on a dirty
++	// outbound (detour, urltest/selector group members, etc.).
++	for {
++		expanded := false
++		for _, tag := range newOrder {
++			if dirty[tag] {
++				continue
++			}
++			existing, ok := s.outbound.Outbound(tag)
++			if !ok {
++				dirty[tag] = true
++				expanded = true
++				continue
++			}
++			for _, dep := range existing.Dependencies() {
++				if dirty[dep] {
++					dirty[tag] = true
++					expanded = true
++					break
++				}
++			}
++		}
++		if !expanded {
++			break
++		}
++	}
++
++	// If default outbound or any outbound referenced by a non-outbound component
++	// (DNS, HTTP client, NTP, inbound, service, endpoint, remote rule-set) is
++	// dirty/removed, fall back to a full Box restart.
++	if s.externalReferencesDirty(oldOptions, newOptions, dirty) {
++		return false, nil
++	}
++
++	// Instantiate dirty outbounds against a private staged view so live
++	// callers never observe unstarted outbounds while dirty dependencies
++	// still resolve each other during startup.
++	staged := s.outbound.NewStagedView()
++	stagedCtx := service.ContextWith[adapter.OutboundManager](ctx, staged)
++	dirtyNew := make([]adapter.Outbound, 0)
++	dirtyNewByTag := make(map[string]adapter.Outbound)
++	keptTags := make(map[string]bool)
++	hadTCPFlow := false
++	hasNewTCPFlow := false
++	startedApplied := false
++	defer func() {
++		if !startedApplied {
++			staged.Abort()
++			for _, ob := range dirtyNew {
++				_ = common.Close(ob)
++			}
++		}
++	}()
++
++	for _, tag := range newOrder {
++		if !dirty[tag] {
++			existing, ok := s.outbound.Outbound(tag)
++			if !ok {
++				return false, nil
++			}
++			keptTags[tag] = true
++			if isTCPFlowOutbound(existing) {
++				hadTCPFlow = true
++			}
++			continue
++		}
++		obOpt := newByTag[tag]
++		outboundCtx := stagedCtx
++		if tag != "" {
++			outboundCtx = adapter.WithContext(outboundCtx, &adapter.InboundContext{
++				Outbound: tag,
++			})
++		}
++		inst, instErr := s.outbound.Instantiate(
++			outboundCtx,
++			s.router,
++			s.logFactory.NewLogger(F.ToString("outbound/", obOpt.Type, "[", tag, "]")),
++			tag,
++			obOpt.Type,
++			obOpt.Options,
++		)
++		if instErr != nil {
++			return false, E.Cause(instErr, "initialize outbound[", tag, "]")
++		}
++		if isTCPFlowOutbound(inst) {
++			hasNewTCPFlow = true
++		}
++		staged.Add(tag, inst)
++		dirtyNew = append(dirtyNew, inst)
++		dirtyNewByTag[tag] = inst
++	}
++
++	// If a new TCP FlowOutbound appears when none existed before, TUN GSO
++	// negotiation may need a full restart.
++	if hasNewTCPFlow && !hadTCPFlow && len(oldOptions.Inbounds) > 0 {
++		endpointHasFlow := false
++		for _, ep := range s.endpoint.Endpoints() {
++			if isTCPFlowOutbound(ep) {
++				endpointHasFlow = true
++				break
++			}
++		}
++		if !endpointHasFlow {
++			return false, nil
++		}
++	}
++
++	// Validate all route rule outbound tags exist in the resulting outbound/endpoint set.
++	validTags := make(map[string]bool, len(newOrder)+len(s.endpoint.Endpoints()))
++	for _, tag := range newOrder {
++		validTags[tag] = true
++	}
++	for _, ep := range s.endpoint.Endpoints() {
++		validTags[ep.Tag()] = true
++	}
++	for _, ruleTag := range collectRuleOutboundTags(newRules) {
++		if !validTags[ruleTag] {
++			return false, E.New("outbound not found: ", ruleTag)
++		}
++	}
++
++	// Pre-validate all new rules before touching live state.
++	preparedRules, err := s.router.PrepareRules(newRules)
++	if err != nil {
++		return false, err
++	}
++	if testAfterPrepareRules != nil {
++		preparedRules = testAfterPrepareRules(preparedRules)
++	}
++
++	// Build final ordered outbound slice.
++	ordered := make([]adapter.Outbound, 0, len(newOrder))
++	for _, tag := range newOrder {
++		if inst, ok := dirtyNewByTag[tag]; ok {
++			ordered = append(ordered, inst)
++		} else {
++			existing, _ := s.outbound.Outbound(tag)
++			ordered = append(ordered, existing)
++		}
++	}
++
++	// Apply outbound diff (starts dirtyNew in dependency order before publishing;
++	// leaves Manager untouched on start error).
++	replacedScopes, rollbackOutbounds, err := s.outbound.ApplyDiff(ordered, dirtyNew, keptTags, staged)
++	if err != nil {
++		for _, rule := range preparedRules {
++			_ = rule.Close()
++		}
++		return false, err
++	}
++	startedApplied = true
++
++	// Swap routing rules atomically.
++	oldRules, err := s.router.SwapRules(preparedRules)
++	if err != nil {
++		rollbackOutbounds()
++		s.router.CloseChangedConnections()
++		return false, err
++	}
++
++	// Detach removed outbounds now that no new connection can route to them.
++	removedScopes := s.outbound.RemoveTags(removedTags)
++
++	// Close any active connections whose outbound changed/was removed or whose
++	// routing decision changed under the new rules; untouched flows stay open.
++	closedConns := s.router.CloseChangedConnections()
++
++	// Refresh ReferenceManager with updated rules and outbound resolvers.
++	s.referenceManager.UpdateOptions(newOptions)
++
++	// Close replaced rules and replaced/removed outbound scopes.
++	for i, oldRule := range oldRules {
++		if closeErr := oldRule.Close(); closeErr != nil {
++			s.logger.Warn(E.Cause(closeErr, "close replaced rule[", i, "]"))
++		}
++	}
++	for _, sc := range replacedScopes {
++		if closeErr := sc.Close(); closeErr != nil {
++			s.logger.Warn(E.Cause(closeErr, "close replaced outbound"))
++		}
++	}
++	for _, sc := range removedScopes {
++		if closeErr := sc.Close(); closeErr != nil {
++			s.logger.Warn(E.Cause(closeErr, "close removed outbound"))
++		}
++	}
++
++	s.logger.Info(
++		"sing-box started (in-place reload: ",
++		addedCount, " added, ",
++		changedCount, " updated, ",
++		len(removedTags), " removed, ",
++		closedConns, " conns closed, ",
++		F.Seconds(time.Since(startTime).Seconds()), "s)",
++	)
++	return true, nil
++}
++
++func (s *Box) externalReferencesDirty(oldOptions, newOptions option.Options, dirty map[string]bool) bool {
++	defaultTag := s.outbound.DefaultTag()
++	if defaultTag != "" {
++		if dirty[defaultTag] {
++			return true
++		}
++	} else {
++		oldFirst := ""
++		if len(oldOptions.Outbounds) > 0 {
++			oldFirst = outboundTagFor(0, oldOptions.Outbounds[0])
++		}
++		newFirst := ""
++		if len(newOptions.Outbounds) > 0 {
++			newFirst = outboundTagFor(0, newOptions.Outbounds[0])
++		}
++		if oldFirst != newFirst || (oldFirst != "" && dirty[oldFirst]) {
++			return true
++		}
++	}
++
++	if oldOptions.NTP != nil && oldOptions.NTP.Enabled && oldOptions.NTP.Detour != "" && dirty[oldOptions.NTP.Detour] {
++		return true
++	}
++	for _, ep := range s.endpoint.Endpoints() {
++		for _, dep := range ep.Dependencies() {
++			if dirty[dep] {
++				return true
++			}
++		}
++	}
++	for _, in := range s.inbound.Inbounds() {
++		if ref, ok := in.(adapter.Referrer); ok {
++			for _, tag := range ref.References() {
++				if dirty[tag] {
++					return true
++				}
++			}
++		}
++	}
++	for _, svc := range s.service.Services() {
++		if ref, ok := svc.(adapter.Referrer); ok {
++			for _, tag := range ref.References() {
++				if dirty[tag] {
++					return true
++				}
++			}
++		}
++	}
++	if ref, ok := s.httpClientService.(adapter.Referrer); ok {
++		for _, tag := range ref.References() {
++			if dirty[tag] {
++				return true
++			}
++		}
++	}
++	for _, tr := range s.dnsTransport.Transports() {
++		if ref, ok := tr.(adapter.Referrer); ok {
++			for _, tag := range ref.References() {
++				if dirty[tag] {
++					return true
++				}
++			}
++		}
++		for _, dep := range tr.Dependencies() {
++			if dirty[dep] {
++				return true
++			}
++		}
++	}
++	if oldOptions.Route != nil {
++		for _, rs := range oldOptions.Route.RuleSet {
++			if rs.Type == C.RuleSetTypeRemote && rs.RemoteOptions.DownloadDetour != "" && dirty[rs.RemoteOptions.DownloadDetour] {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/box_reload_test.go b/box_reload_test.go
+new file mode 100644
+index 0000000..7bb184c
+--- /dev/null
++++ b/box_reload_test.go
+@@ -0,0 +1,718 @@
++package box_test
++
++import (
++	"bufio"
++	"context"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"strings"
++	"testing"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/include"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func testContext() context.Context {
++	return include.Context(context.Background())
++}
++
++func parseOptions(t *testing.T, ctx context.Context, raw string) option.Options {
++	t.Helper()
++	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
++	if err != nil {
++		t.Fatalf("unmarshal options: %v", err)
++	}
++	return opts
++}
++
++func TestReloadRoutesAndOutboundsInPlace(t *testing.T) {
++	ctx := testContext()
++	cfgV1 := `{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "direct", "tag": "keep-a" },
++			{ "type": "direct", "tag": "mod-base" },
++			{ "type": "urltest", "tag": "grp-mod", "outbounds": ["mod-base"] },
++			{ "type": "direct", "tag": "remove-me" }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "action": "sniff" },
++				{ "domain_suffix": ["a.example"], "outbound": "keep-a" },
++				{ "domain_suffix": ["old.example"], "outbound": "remove-me" }
++			]
++		}
++	}`
++	optsV1 := parseOptions(t, ctx, cfgV1)
++
++	b, err := box.New(box.Options{
++		Context: ctx,
++		Options: optsV1,
++	})
++	if err != nil {
++		t.Fatalf("box.New: %v", err)
++	}
++	if err := b.Start(); err != nil {
++		t.Fatalf("box.Start: %v", err)
++	}
++	defer func() {
++		if closeErr := b.Close(); closeErr != nil {
++			t.Fatalf("box.Close: %v", closeErr)
++		}
++	}()
++
++	directBefore, ok := b.Outbound().Outbound("direct")
++	if !ok {
++		t.Fatal("missing direct outbound")
++	}
++	keepABefore, ok := b.Outbound().Outbound("keep-a")
++	if !ok {
++		t.Fatal("missing keep-a outbound")
++	}
++	grpBefore, ok := b.Outbound().Outbound("grp-mod")
++	if !ok {
++		t.Fatal("missing grp-mod outbound")
++	}
++
++	// v2: keep direct & keep-a unchanged, modify mod-base (which must transitively
++	// rebuild grp-mod), add add-b, remove remove-me, and update route.rules.
++	cfgV2 := `{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "direct", "tag": "keep-a" },
++			{ "type": "direct", "tag": "mod-base", "connect_timeout": "9s" },
++			{ "type": "urltest", "tag": "grp-mod", "outbounds": ["mod-base"] },
++			{ "type": "direct", "tag": "add-b" }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "action": "sniff" },
++				{ "domain_suffix": ["a.example"], "outbound": "keep-a" },
++				{ "domain_suffix": ["b.example"], "outbound": "add-b" },
++				{ "domain_suffix": ["g.example"], "outbound": "grp-mod" }
++			]
++		}
++	}`
++	optsV2 := parseOptions(t, ctx, cfgV2)
++
++	reloaded, err := b.ReloadRoutesAndOutbounds(optsV1, optsV2)
++	if err != nil {
++		t.Fatalf("ReloadRoutesAndOutbounds v1->v2 error: %v", err)
++	}
++	if !reloaded {
++		t.Fatal("expected v1->v2 to reload in place, got reloaded=false")
++	}
++
++	directAfter, _ := b.Outbound().Outbound("direct")
++	keepAAfter, _ := b.Outbound().Outbound("keep-a")
++	grpAfter, _ := b.Outbound().Outbound("grp-mod")
++
++	if directAfter != directBefore {
++		t.Fatal("direct outbound instance was recreated instead of preserved")
++	}
++	if keepAAfter != keepABefore {
++		t.Fatal("keep-a outbound instance was recreated instead of preserved")
++	}
++	if grpAfter == grpBefore {
++		t.Fatal("grp-mod was not rebuilt despite its dependency mod-base changing")
++	}
++	if _, ok := b.Outbound().Outbound("add-b"); !ok {
++		t.Fatal("add-b outbound not present after reload")
++	}
++	if _, ok := b.Outbound().Outbound("remove-me"); ok {
++		t.Fatal("remove-me outbound still present after reload")
++	}
++	if got := len(b.Router().Rules()); got != 4 {
++		t.Fatalf("expected 4 rules after reload, got %d", got)
++	}
++
++	// Structural change (log level changed) must return reloaded=false, err=nil.
++	cfgV3 := `{
++		"log": { "level": "info" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": []
++		}
++	}`
++	optsV3 := parseOptions(t, ctx, cfgV3)
++	reloaded, err = b.ReloadRoutesAndOutbounds(optsV2, optsV3)
++	if err != nil {
++		t.Fatalf("structural diff returned unexpected error: %v", err)
++	}
++	if reloaded {
++		t.Fatal("expected structural diff to return reloaded=false")
++	}
++
++	// Invalid rule referencing missing outbound must error and leave v2 intact.
++	cfgBad := `{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "direct", "tag": "keep-a" }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "domain_suffix": ["bad.example"], "outbound": "does-not-exist" }
++			]
++		}
++	}`
++	optsBad := parseOptions(t, ctx, cfgBad)
++	reloaded, err = b.ReloadRoutesAndOutbounds(optsV2, optsBad)
++	if err == nil {
++		t.Fatal("expected error for missing outbound in rule, got nil")
++	}
++	if reloaded {
++		t.Fatal("expected reloaded=false on invalid config")
++	}
++	if got := len(b.Router().Rules()); got != 4 {
++		t.Fatalf("expected rules to remain intact (4) after failed reload, got %d", got)
++	}
++	if _, ok := b.Outbound().Outbound("add-b"); !ok {
++		t.Fatal("add-b outbound should remain intact after failed reload")
++	}
++}
++
++// startTestSocks5Server starts a minimal SOCKS5 TCP server on 127.0.0.1:0 that
++// replies to each line on every CONNECT stream with "<label>:<line>".
++// Using real socks outbounds specifically exercises F3 because protocol/socks
++// has no adapter.Lifecycle and never closes open connections on scope close.
++func startTestSocks5Server(t *testing.T, label string) int {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen socks5 %s: %v", label, err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(conn net.Conn) {
++				defer conn.Close()
++				// SOCKS5 greeting: VER, NMETHODS, METHODS...
++				hdr := make([]byte, 2)
++				if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 5 {
++					return
++				}
++				methods := make([]byte, int(hdr[1]))
++				if _, err := io.ReadFull(conn, methods); err != nil {
++					return
++				}
++				if _, err := conn.Write([]byte{5, 0}); err != nil {
++					return
++				}
++				// SOCKS5 CONNECT request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
++				req := make([]byte, 4)
++				if _, err := io.ReadFull(conn, req); err != nil || req[0] != 5 || req[1] != 1 {
++					return
++				}
++				switch req[3] {
++				case 1: // IPv4
++					buf := make([]byte, 6)
++					if _, err := io.ReadFull(conn, buf); err != nil {
++						return
++					}
++				case 3: // Domain
++					lenBuf := make([]byte, 1)
++					if _, err := io.ReadFull(conn, lenBuf); err != nil {
++						return
++					}
++					buf := make([]byte, int(lenBuf[0])+2)
++					if _, err := io.ReadFull(conn, buf); err != nil {
++						return
++					}
++				case 4: // IPv6
++					buf := make([]byte, 18)
++					if _, err := io.ReadFull(conn, buf); err != nil {
++						return
++					}
++				default:
++					return
++				}
++				reply := []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}
++				binary.BigEndian.PutUint16(reply[8:10], uint16(ln.Addr().(*net.TCPAddr).Port))
++				if _, err := conn.Write(reply); err != nil {
++					return
++				}
++				scanner := bufio.NewScanner(conn)
++				for scanner.Scan() {
++					if _, err := fmt.Fprintf(conn, "%s:%s\n", label, scanner.Text()); err != nil {
++						return
++					}
++				}
++			}(c)
++		}
++	}()
++	return ln.Addr().(*net.TCPAddr).Port
++}
++
++func openRoutedPipe(t *testing.T, b *box.Box, processPath string) (net.Conn, *bufio.Reader) {
++	t.Helper()
++	client, server := net.Pipe()
++	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
++	md := adapter.InboundContext{
++		Inbound:     "tun-in",
++		InboundType: "tun",
++		IPVersion:   4,
++		Source:      M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 50000),
++		Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.10"), 443),
++		ProcessInfo: &adapter.ConnectionOwner{
++			ProcessPaths: []string{processPath},
++		},
++	}
++	go b.Router().RouteConnectionEx(context.Background(), server, md, nil)
++	return client, bufio.NewReader(client)
++}
++
++func roundTripLine(t *testing.T, conn net.Conn, reader *bufio.Reader, payload string) string {
++	t.Helper()
++	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
++	defer func() { _ = conn.SetDeadline(time.Time{}) }()
++	if _, err := fmt.Fprintf(conn, "%s\n", payload); err != nil {
++		t.Fatalf("write %q: %v", payload, err)
++	}
++	line, err := reader.ReadString('\n')
++	if err != nil {
++		t.Fatalf("read reply for %q: %v", payload, err)
++	}
++	return strings.TrimSpace(line)
++}
++
++func assertConnClosed(t *testing.T, conn net.Conn, reader *bufio.Reader, label string) {
++	t.Helper()
++	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++	defer func() { _ = conn.SetDeadline(time.Time{}) }()
++	// Either an immediate read returns EOF/closed, or a probe write/read fails.
++	_, writeErr := conn.Write([]byte("probe\n"))
++	if writeErr != nil {
++		return
++	}
++	line, readErr := reader.ReadString('\n')
++	if readErr == nil {
++		t.Fatalf("%s: expected connection to be closed after reload, but got reply %q", label, strings.TrimSpace(line))
++	}
++}
++
++// F3: Rebinding a profile from exit-x to exit-y (both kept), mutating an exit
++// under the same tag, or removing a profile's rule must close live connections
++// on the old path while keeping untouched profiles' connections open.
++func TestReloadRoutesAndOutboundsF3ClosesChangedConnections(t *testing.T) {
++	portX := startTestSocks5Server(t, "EXIT-X")
++	portY := startTestSocks5Server(t, "EXIT-Y")
++	portX2 := startTestSocks5Server(t, "EXIT-X2")
++
++	ctx := testContext()
++	cfgV1 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-x", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-y", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-rebind/"], "outbound": "exit-x" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-keep/"], "outbound": "exit-x" }
++			]
++		}
++	}`, portX, portY)
++	optsV1 := parseOptions(t, ctx, cfgV1)
++
++	b, err := box.New(box.Options{Context: ctx, Options: optsV1})
++	if err != nil {
++		t.Fatalf("box.New: %v", err)
++	}
++	if err := b.Start(); err != nil {
++		t.Fatalf("box.Start: %v", err)
++	}
++	defer func() { _ = b.Close() }()
++
++	rebindPath := "/home/u/.local/share/ucc/profiles/agy-rebind/bin/agy"
++	keepPath := "/home/u/.local/share/ucc/profiles/agy-keep/bin/agy"
++
++	connRebind, rRebind := openRoutedPipe(t, b, rebindPath)
++	connKeep, rKeep := openRoutedPipe(t, b, keepPath)
++
++	if got := roundTripLine(t, connRebind, rRebind, "hello1"); got != "EXIT-X:hello1" {
++		t.Fatalf("pre-reload agy-rebind expected EXIT-X, got %q", got)
++	}
++	if got := roundTripLine(t, connKeep, rKeep, "keep1"); got != "EXIT-X:keep1" {
++		t.Fatalf("pre-reload agy-keep expected EXIT-X, got %q", got)
++	}
++
++	// Step 1 (rebind rule X -> Y, both exits kept unchanged):
++	// agy-rebind's held connection MUST close; agy-keep's held connection MUST survive;
++	// new agy-rebind flows MUST leave via EXIT-Y.
++	cfgV2 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-x", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-y", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-rebind/"], "outbound": "exit-y" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-keep/"], "outbound": "exit-x" }
++			]
++		}
++	}`, portX, portY)
++	optsV2 := parseOptions(t, ctx, cfgV2)
++
++	reloaded, err := b.ReloadRoutesAndOutbounds(optsV1, optsV2)
++	if err != nil || !reloaded {
++		t.Fatalf("v1->v2 reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	assertConnClosed(t, connRebind, rRebind, "rebound agy-rebind conn")
++	if got := roundTripLine(t, connKeep, rKeep, "keep2"); got != "EXIT-X:keep2" {
++		t.Fatalf("untouched agy-keep should survive rebind of sibling profile, got %q", got)
++	}
++	connRebindY, rRebindY := openRoutedPipe(t, b, rebindPath)
++	if got := roundTripLine(t, connRebindY, rRebindY, "after-rebind"); got != "EXIT-Y:after-rebind" {
++		t.Fatalf("new agy-rebind flow should leave via EXIT-Y, got %q", got)
++	}
++
++	// Step 2 (mutate exit-x under the same tag):
++	// agy-keep's held connection on old exit-x MUST close; agy-rebind's held
++	// connection on untouched exit-y MUST survive; new agy-keep flow uses EXIT-X2.
++	cfgV3 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-x", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-y", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-rebind/"], "outbound": "exit-y" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-keep/"], "outbound": "exit-x" }
++			]
++		}
++	}`, portX2, portY)
++	optsV3 := parseOptions(t, ctx, cfgV3)
++
++	reloaded, err = b.ReloadRoutesAndOutbounds(optsV2, optsV3)
++	if err != nil || !reloaded {
++		t.Fatalf("v2->v3 reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	assertConnClosed(t, connKeep, rKeep, "mutated exit-x agy-keep conn")
++	if got := roundTripLine(t, connRebindY, rRebindY, "still-y"); got != "EXIT-Y:still-y" {
++		t.Fatalf("untouched agy-rebind on exit-y should survive exit-x mutation, got %q", got)
++	}
++	connKeepX2, rKeepX2 := openRoutedPipe(t, b, keepPath)
++	if got := roundTripLine(t, connKeepX2, rKeepX2, "after-mutate"); got != "EXIT-X2:after-mutate" {
++		t.Fatalf("new agy-keep flow should leave via EXIT-X2, got %q", got)
++	}
++
++	// Step 3 (remove agy-rebind rule so it hits reject):
++	// agy-rebind's held connection on exit-y MUST close; agy-keep on exit-x2 MUST survive.
++	cfgV4 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-x", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-y", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-keep/"], "outbound": "exit-x" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-rebind/"], "action": "reject" }
++			]
++		}
++	}`, portX2, portY)
++	optsV4 := parseOptions(t, ctx, cfgV4)
++
++	reloaded, err = b.ReloadRoutesAndOutbounds(optsV3, optsV4)
++	if err != nil || !reloaded {
++		t.Fatalf("v3->v4 reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	assertConnClosed(t, connRebindY, rRebindY, "rejected agy-rebind conn")
++	if got := roundTripLine(t, connKeepX2, rKeepX2, "still-x2"); got != "EXIT-X2:still-x2" {
++		t.Fatalf("untouched agy-keep on exit-x2 should survive, got %q", got)
++	}
++}
++
++// N2: A domain/protocol rule placed ahead of a sniff rule must be re-evaluated
++// against pre-sniff metadata so an identical-rule reload closes 0 conns on an
++// already-sniffed flow, while a post-sniff domain rule change still closes it.
++func TestReloadRoutesAndOutboundsN2DomainRuleBeforeSniff(t *testing.T) {
++	portA := startTestSocks5Server(t, "EXIT-A")
++	portB := startTestSocks5Server(t, "EXIT-B")
++
++	ctx := testContext()
++	cfgV1 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-a", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-b", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "domain_suffix": ["sniffed.example"], "outbound": "exit-b" },
++				{ "action": "sniff" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n2/"], "outbound": "exit-a" }
++			]
++		}
++	}`, portA, portB)
++	optsV1 := parseOptions(t, ctx, cfgV1)
++
++	b, err := box.New(box.Options{Context: ctx, Options: optsV1})
++	if err != nil {
++		t.Fatalf("box.New: %v", err)
++	}
++	if err := b.Start(); err != nil {
++		t.Fatalf("box.Start: %v", err)
++	}
++	defer func() { _ = b.Close() }()
++
++	client, server := net.Pipe()
++	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
++	md := adapter.InboundContext{
++		Inbound:     "tun-in",
++		InboundType: "tun",
++		IPVersion:   4,
++		Source:      M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 50001),
++		Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.10"), 80),
++		ProcessInfo: &adapter.ConnectionOwner{
++			ProcessPaths: []string{"/home/u/.local/share/ucc/profiles/agy-n2/bin/agy"},
++		},
++	}
++	go b.Router().RouteConnectionEx(context.Background(), server, md, nil)
++	reader := bufio.NewReader(client)
++
++	// Send an HTTP request whose Host header triggers actionSniff (Protocol=http,
++	// Domain=sniffed.example). Rule 0 (domain_suffix before sniff) must NOT have
++	// matched pre-sniff, so the flow must route to exit-a.
++	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
++	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: sniffed.example\r\n\r\n"); err != nil {
++		t.Fatalf("write http request: %v", err)
++	}
++	for _, want := range []string{"EXIT-A:GET / HTTP/1.1", "EXIT-A:Host: sniffed.example", "EXIT-A:"} {
++		line, err := reader.ReadString('\n')
++		if err != nil {
++			t.Fatalf("read echoed http line (want %q): %v", want, err)
++		}
++		if strings.TrimSpace(line) != want {
++			t.Fatalf("pre-reload echoed line = %q, want %q", strings.TrimSpace(line), want)
++		}
++	}
++	_ = client.SetDeadline(time.Time{})
++
++	// Identical-rule reload MUST close 0 conns (the domain rule ahead of sniff
++	// must not falsely match the post-sniff Domain).
++	optsV1Identical := parseOptions(t, ctx, cfgV1)
++	reloaded, err := b.ReloadRoutesAndOutbounds(optsV1, optsV1Identical)
++	if err != nil || !reloaded {
++		t.Fatalf("identical-rule reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	if got := roundTripLine(t, client, reader, "after-identical-reload"); got != "EXIT-A:after-identical-reload" {
++		t.Fatalf("N2 regression: unchanged sniffed conn closed or rerouted on identical-rule reload, got %q", got)
++	}
++
++	// Conversely, adding a matching domain rule AFTER sniff that rebinds
++	// sniffed.example to exit-b MUST close the connection.
++	cfgV2 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-a", "server": "127.0.0.1", "server_port": %d },
++			{ "type": "socks", "tag": "exit-b", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "domain_suffix": ["sniffed.example"], "outbound": "exit-b" },
++				{ "action": "sniff" },
++				{ "domain_suffix": ["sniffed.example"], "outbound": "exit-b" },
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n2/"], "outbound": "exit-a" }
++			]
++		}
++	}`, portA, portB)
++	optsV2 := parseOptions(t, ctx, cfgV2)
++	reloaded, err = b.ReloadRoutesAndOutbounds(optsV1Identical, optsV2)
++	if err != nil || !reloaded {
++		t.Fatalf("v1->v2 post-sniff rule change reload failed: reloaded=%v err=%v", reloaded, err)
++	}
++	assertConnClosed(t, client, reader, "post-sniff domain rule change conn")
++}
++
++type stubRuleAction struct{}
++
++func (stubRuleAction) Type() string   { return C.RuleActionTypeRoute }
++func (stubRuleAction) String() string { return "stub-fail-rule" }
++
++type blockingFailRule struct {
++	inStart      chan struct{}
++	releaseStart chan struct{}
++	err          error
++}
++
++func (r *blockingFailRule) Match(*adapter.InboundContext) bool { return false }
++func (r *blockingFailRule) String() string                     { return "blockingFailRule" }
++func (r *blockingFailRule) Type() string                       { return C.RuleTypeDefault }
++func (r *blockingFailRule) Action() adapter.RuleAction         { return stubRuleAction{} }
++func (r *blockingFailRule) Close() error                       { return nil }
++func (r *blockingFailRule) Start() error {
++	close(r.inStart)
++	<-r.releaseStart
++	return r.err
++}
++
++// N1: If SwapRules fails after ApplyDiff has published new outbound instances,
++// rollback must restore old outbounds AND close any connection opened through
++// the newly published instance during the SwapRules window while keeping
++// pre-existing connections on the restored old outbound alive.
++func TestReloadRoutesAndOutboundsN1RollbackClosesNewConns(t *testing.T) {
++	portOld := startTestSocks5Server(t, "EXIT-OLD")
++	portNew := startTestSocks5Server(t, "EXIT-NEW")
++
++	ctx := testContext()
++	cfgV1 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-t", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n1/"], "outbound": "exit-t" }
++			]
++		}
++	}`, portOld)
++	cfgV2 := fmt.Sprintf(`{
++		"log": { "level": "error" },
++		"outbounds": [
++			{ "type": "direct", "tag": "direct" },
++			{ "type": "socks", "tag": "exit-t", "server": "127.0.0.1", "server_port": %d }
++		],
++		"route": {
++			"final": "direct",
++			"find_process": true,
++			"rules": [
++				{ "process_path_regex": ["\\.local/share/ucc/profiles/agy-n1/"], "outbound": "exit-t" }
++			]
++		}
++	}`, portNew)
++
++	optsV1 := parseOptions(t, ctx, cfgV1)
++	optsV2 := parseOptions(t, ctx, cfgV2)
++
++	b, err := box.New(box.Options{Context: ctx, Options: optsV1})
++	if err != nil {
++		t.Fatalf("box.New: %v", err)
++	}
++	if err := b.Start(); err != nil {
++		t.Fatalf("box.Start: %v", err)
++	}
++	defer func() { _ = b.Close() }()
++
++	oldExitT, ok := b.Outbound().Outbound("exit-t")
++	if !ok {
++		t.Fatal("missing initial exit-t")
++	}
++
++	procPath := "/home/u/.local/share/ucc/profiles/agy-n1/bin/agy"
++	connOld, rOld := openRoutedPipe(t, b, procPath)
++	if got := roundTripLine(t, connOld, rOld, "before"); got != "EXIT-OLD:before" {
++		t.Fatalf("pre-reload conn expected EXIT-OLD, got %q", got)
++	}
++
++	failRule := &blockingFailRule{
++		inStart:      make(chan struct{}),
++		releaseStart: make(chan struct{}),
++		err:          errors.New("simulated rule start failure"),
++	}
++	box.SetTestAfterPrepareRules(func(rules []adapter.Rule) []adapter.Rule {
++		return append(rules, failRule)
++	})
++	t.Cleanup(func() { box.SetTestAfterPrepareRules(nil) })
++
++	type reloadRes struct {
++		reloaded bool
++		err      error
++	}
++	doneCh := make(chan reloadRes, 1)
++	go func() {
++		reloaded, reloadErr := b.ReloadRoutesAndOutbounds(optsV1, optsV2)
++		doneCh <- reloadRes{reloaded: reloaded, err: reloadErr}
++	}()
++
++	// Wait until ApplyDiff has published new exit-t and SwapRules is blocked inside rule.Start().
++	select {
++	case <-failRule.inStart:
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for SwapRules to enter rule.Start")
++	}
++
++	// Dial on tag exit-t during the block: it must land on the newly published EXIT-NEW instance.
++	connDuringBlock, rDuringBlock := openRoutedPipe(t, b, procPath)
++	if got := roundTripLine(t, connDuringBlock, rDuringBlock, "during-block"); got != "EXIT-NEW:during-block" {
++		close(failRule.releaseStart)
++		t.Fatalf("conn dialed during SwapRules block expected EXIT-NEW, got %q", got)
++	}
++
++	// Unblock rule.Start so SwapRules fails and triggers rollback + CloseChangedConnections.
++	close(failRule.releaseStart)
++	res := <-doneCh
++	if res.reloaded || res.err == nil {
++		t.Fatalf("expected failed reload after rule.Start error, got reloaded=%v err=%v", res.reloaded, res.err)
++	}
++
++	// Outbound tag must be restored to oldExitT.
++	restoredExitT, ok := b.Outbound().Outbound("exit-t")
++	if !ok || restoredExitT != oldExitT {
++		t.Fatalf("exit-t was not rolled back to original instance")
++	}
++
++	// Connection opened through EXIT-NEW during the SwapRules window MUST be closed.
++	assertConnClosed(t, connDuringBlock, rDuringBlock, "N1 conn dialed on new exit-t during SwapRules block")
++
++	// Pre-existing connection on EXIT-OLD MUST stay alive.
++	if got := roundTripLine(t, connOld, rOld, "after-rollback"); got != "EXIT-OLD:after-rollback" {
++		t.Fatalf("pre-existing conn on restored exit-t should survive rollback, got %q", got)
++	}
++
++	// Subsequent new dials must use restored EXIT-OLD.
++	connAfter, rAfter := openRoutedPipe(t, b, procPath)
++	if got := roundTripLine(t, connAfter, rAfter, "new-after"); got != "EXIT-OLD:new-after" {
++		t.Fatalf("post-rollback dial expected EXIT-OLD, got %q", got)
++	}
++}
+diff --git a/cmd/sing-box/cmd_run.go b/cmd/sing-box/cmd_run.go
+index fecd99a..cc10ba1 100644
+--- a/cmd/sing-box/cmd_run.go
++++ b/cmd/sing-box/cmd_run.go
+@@ -196,28 +196,43 @@ func run() error {
+ 		for {
+ 			osSignal := <-osSignals
+ 			if osSignal == syscall.SIGHUP {
++				newOptions, readErr := readConfigAndMerge()
++				if readErr != nil {
++					log.Error(E.Cause(readErr, "reload service"))
++					continue
++				}
+ 				err = check()
+ 				if err != nil {
+ 					log.Error(E.Cause(err, "reload service"))
+ 					continue
+ 				}
++				reloaded, reloadErr := instance.ReloadRoutesAndOutbounds(options, newOptions)
++				if reloadErr != nil {
++					log.Error(E.Cause(reloadErr, "reload service"))
++					continue
++				}
++				if reloaded {
++					options = newOptions
++					runtimeDebug.FreeOSMemory()
++					continue
++				}
++				cancel()
++				closeCtx, closed := context.WithCancel(context.Background())
++				go closeMonitor(closeCtx)
++				err = instance.Close()
++				closed()
++				options = newOptions
++				break
+ 			}
+ 			cancel()
+ 			closeCtx, closed := context.WithCancel(context.Background())
+ 			go closeMonitor(closeCtx)
+ 			err = instance.Close()
+ 			closed()
+-			if osSignal != syscall.SIGHUP {
+-				if err != nil {
+-					log.Error(E.Cause(err, "sing-box did not closed properly"))
+-				}
+-				return nil
++			if err != nil {
++				log.Error(E.Cause(err, "sing-box did not closed properly"))
+ 			}
+-			break
+-		}
+-		options, err = readConfigAndMerge()
+-		if err != nil {
+-			return err
++			return nil
+ 		}
+ 	}
+ }
+diff --git a/export_reload_test.go b/export_reload_test.go
+new file mode 100644
+index 0000000..473f68c
+--- /dev/null
++++ b/export_reload_test.go
+@@ -0,0 +1,7 @@
++package box
++
++import "github.com/sagernet/sing-box/adapter"
++
++func SetTestAfterPrepareRules(fn func([]adapter.Rule) []adapter.Rule) {
++	testAfterPrepareRules = fn
++}
+diff --git a/route/conn.go b/route/conn.go
+index 4e527c5..3066717 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -241,8 +241,8 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
+ 	}
+ 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
+ 	if err != nil {
+-		conn.Close()
+ 		remotePacketConn.Close()
++		N.CloseOnHandshakeFailure(conn, onClose, err)
+ 		m.logger.ErrorContext(ctx, "report handshake success: ", err)
+ 		return
+ 	}
+diff --git a/route/flow_tracker.go b/route/flow_tracker.go
+index 6b07cab..2237bc4 100644
+--- a/route/flow_tracker.go
++++ b/route/flow_tracker.go
+@@ -10,12 +10,14 @@ import (
+ 	"github.com/sagernet/sing-tun"
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/byteformats"
++	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+ )
+ 
+ var (
+ 	_ tun.FlowTracker = (*flowLogger)(nil)
+ 	_ tun.FlowTracker = (*flowInterrupter)(nil)
++	_ tun.FlowTracker = (*reloadFlowTracker)(nil)
+ 	_ tun.FlowTracker = multiFlowTracker(nil)
+ )
+ 
+@@ -148,3 +150,59 @@ func (t *flowInterrupter) CloseFlow(reason tun.FlowCloseReason) {
+ 		remove()
+ 	}
+ }
++
++type reloadFlowTracker struct {
++	router           *Router
++	reloadGen        uint64
++	metadata         adapter.InboundContext
++	postSniff        sniffSnapshot
++	effectiveDest    M.Socksaddr
++	selectedOutbound adapter.Outbound
++	outboundChain    []adapter.Outbound
++	remove           func()
++}
++
++func newReloadFlowTracker(router *Router, reloadGen uint64, metadata adapter.InboundContext, postSniff sniffSnapshot, effectiveDest M.Socksaddr, selectedOutbound adapter.Outbound, outboundChain []adapter.Outbound) *reloadFlowTracker {
++	return &reloadFlowTracker{
++		router:           router,
++		reloadGen:        reloadGen,
++		metadata:         metadata,
++		postSniff:        postSniff,
++		effectiveDest:    effectiveDest,
++		selectedOutbound: selectedOutbound,
++		outboundChain:    outboundChain,
++	}
++}
++
++func (t *reloadFlowTracker) AttachFlow(handle tun.FlowHandle) {
++	remove, ok := t.router.registerActiveConn(t.reloadGen, &activeRouteConn{
++		metadata:         t.metadata,
++		postSniff:        t.postSniff,
++		effectiveDest:    t.effectiveDest,
++		selectedOutbound: t.selectedOutbound,
++		outboundChain:    t.outboundChain,
++		closer: func() {
++			handle.CloseFlow()
++		},
++	})
++	if !ok {
++		handle.CloseFlow()
++		return
++	}
++	t.remove = remove
++}
++
++func (t *reloadFlowTracker) CountForward(n int) {
++}
++
++func (t *reloadFlowTracker) CountReverse(n int) {
++}
++
++func (t *reloadFlowTracker) FlowEstablished() {
++}
++
++func (t *reloadFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
++	if t.remove != nil {
++		t.remove()
++	}
++}
+diff --git a/route/reference.go b/route/reference.go
+index 9ff9a68..62dbfe2 100644
+--- a/route/reference.go
++++ b/route/reference.go
+@@ -3,6 +3,7 @@ package route
+ import (
+ 	"context"
+ 	"slices"
++	"sync"
+ 	"sync/atomic"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -20,6 +21,7 @@ var _ adapter.LifecycleService = (*ReferenceManager)(nil)
+ type ReferenceManager struct {
+ 	ctx                    context.Context
+ 	logger                 log.ContextLogger
++	access                 sync.Mutex
+ 	rules                  []option.Rule
+ 	dnsRules               []option.DNSRule
+ 	staticOutbounds        []string
+@@ -82,6 +84,27 @@ func (m *ReferenceManager) Name() string {
+ 	return "reference manager"
+ }
+ 
++func (m *ReferenceManager) UpdateOptions(options option.Options) {
++	var staticTransports []string
++	for _, outboundOptions := range options.Outbounds {
++		staticTransports = appendDomainResolver(staticTransports, outboundOptions.Options)
++	}
++	for _, endpointOptions := range options.Endpoints {
++		staticTransports = appendDomainResolver(staticTransports, endpointOptions.Options)
++	}
++	var rules []option.Rule
++	if options.Route != nil {
++		rules = options.Route.Rules
++	}
++	m.access.Lock()
++	m.staticTransports = staticTransports
++	m.rules = rules
++	m.access.Unlock()
++	if m.subscriber != nil {
++		m.subscriber.Emit(struct{}{})
++	}
++}
++
+ func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if stage != adapter.StartStateStarted {
+ 		return nil
+@@ -147,7 +170,12 @@ func (m *ReferenceManager) update() {
+ 	networkManager := service.FromContext[adapter.NetworkManager](m.ctx)
+ 	httpClientManager := service.FromContext[adapter.HTTPClientManager](m.ctx)
+ 
+-	transportQueue := slices.Clone(m.staticTransports)
++	m.access.Lock()
++	staticTransports := slices.Clone(m.staticTransports)
++	rules := slices.Clone(m.rules)
++	m.access.Unlock()
++
++	transportQueue := staticTransports
+ 	outboundQueue := slices.Clone(m.staticOutbounds)
+ 	if !collectDNSRuleReferences(m.dnsRules, mode, &transportQueue) {
+ 		defaultTransport := transportManager.Default()
+@@ -156,7 +184,7 @@ func (m *ReferenceManager) update() {
+ 		}
+ 	}
+ 	transportQueue = append(transportQueue, networkManager.DefaultOptions().DomainResolver)
+-	if !collectRuleReferences(m.rules, mode, &outboundQueue, &transportQueue) {
++	if !collectRuleReferences(rules, mode, &outboundQueue, &transportQueue) {
+ 		defaultOutbound := outboundManager.Default()
+ 		if defaultOutbound != nil {
+ 			outboundQueue = append(outboundQueue, defaultOutbound.Tag())
+diff --git a/route/route.go b/route/route.go
+index 24befe3..3ded6a9 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -106,6 +106,13 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewConn(conn)
+ 	}
++	reloadGen := r.reloadGen.Load()
++	preSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	preDest := metadata.Destination
+ 	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
+ 	if err != nil {
+ 		return err
+@@ -160,16 +167,53 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+ 	}
+ 	metadata.RouteOutbound = selectedOutbound.Tag()
+ 	metadata.OutboundChain = chain
++	postSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	matchMeta := metadata
++	matchMeta.Protocol = preSniff.protocol
++	matchMeta.Domain = preSniff.domain
++	matchMeta.Client = preSniff.client
++	if matchMeta.RouteOriginalDestination.IsValid() {
++		matchMeta.Destination = matchMeta.RouteOriginalDestination
++		matchMeta.RouteOriginalDestination = M.Socksaddr{}
++	}
++	if !metadata.FakeIP && !preDest.IsDomain() && matchMeta.Destination.IsDomain() {
++		matchMeta.Destination = preDest
++	}
++	effectiveDest := metadata.Destination
+ 	for _, tracker := range r.trackers {
+ 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
+ 	}
+ 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
++	connCtx, cancelConn := context.WithCancel(ctx)
++	removeActive, ok := r.registerActiveConn(reloadGen, &activeRouteConn{
++		metadata:         matchMeta,
++		postSniff:        postSniff,
++		effectiveDest:    effectiveDest,
++		selectedOutbound: selectedOutbound,
++		outboundChain:    chain,
++		closer: func() {
++			cancelConn()
++			_ = conn.Close()
++		},
++	})
++	if !ok {
++		cancelConn()
++		return E.New("route changed during reload")
++	}
++	onClose = N.AppendClose(onClose, func(it error) {
++		removeActive()
++		cancelConn()
++	})
+ 	onClose = registerInterrupt(chain, conn, onClose)
+ 	outbound := chain[len(chain)-1]
+ 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
+-		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
++		outboundHandler.NewConnection(connCtx, conn, metadata, onClose)
+ 	} else {
+-		r.connection.NewConnection(ctx, outbound, conn, metadata, onClose)
++		r.connection.NewConnection(connCtx, outbound, conn, metadata, onClose)
+ 	}
+ 	return nil
+ }
+@@ -274,6 +318,13 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
+ 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+ 	}
++	reloadGen := r.reloadGen.Load()
++	preSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	preDest := metadata.Destination
+ 	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
+ 	if err != nil {
+ 		return err
+@@ -326,6 +377,23 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 	}
+ 	metadata.RouteOutbound = selectedOutbound.Tag()
+ 	metadata.OutboundChain = chain
++	postSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	matchMeta := metadata
++	matchMeta.Protocol = preSniff.protocol
++	matchMeta.Domain = preSniff.domain
++	matchMeta.Client = preSniff.client
++	if matchMeta.RouteOriginalDestination.IsValid() {
++		matchMeta.Destination = matchMeta.RouteOriginalDestination
++		matchMeta.RouteOriginalDestination = M.Socksaddr{}
++	}
++	if !metadata.FakeIP && !preDest.IsDomain() && matchMeta.Destination.IsDomain() {
++		matchMeta.Destination = preDest
++	}
++	effectiveDest := metadata.Destination
+ 	for _, tracker := range r.trackers {
+ 		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
+ 	}
+@@ -333,12 +401,32 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
+ 	}
+ 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
++	connCtx, cancelConn := context.WithCancel(ctx)
++	removeActive, ok := r.registerActiveConn(reloadGen, &activeRouteConn{
++		metadata:         matchMeta,
++		postSniff:        postSniff,
++		effectiveDest:    effectiveDest,
++		selectedOutbound: selectedOutbound,
++		outboundChain:    chain,
++		closer: func() {
++			cancelConn()
++			_ = conn.Close()
++		},
++	})
++	if !ok {
++		cancelConn()
++		return E.New("route changed during reload")
++	}
++	onClose = N.AppendClose(onClose, func(it error) {
++		removeActive()
++		cancelConn()
++	})
+ 	onClose = registerInterrupt(chain, conn, onClose)
+ 	outbound := chain[len(chain)-1]
+ 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
+-		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
++		outboundHandler.NewPacketConnection(connCtx, conn, metadata, onClose)
+ 	} else {
+-		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
++		r.connection.NewPacketConnection(connCtx, outbound, conn, metadata, onClose)
+ 	}
+ 	return nil
+ }
+@@ -348,11 +436,18 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+ 	metadata.PreMatch = true
+ 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
+ 	packetDestination := metadata.Destination
++	reloadGen := r.reloadGen.Load()
+ 	err := r.prepareMatchMetadata(ctx, &metadata)
+ 	if err != nil {
+ 		return continueResult
+ 	}
+-	for currentRuleIndex, currentRule := range r.rules {
++	preSniff := sniffSnapshot{
++		protocol: metadata.Protocol,
++		domain:   metadata.Domain,
++		client:   metadata.Client,
++	}
++	preDest := metadata.Destination
++	for currentRuleIndex, currentRule := range r.Rules() {
+ 		metadata.ResetRuleCache()
+ 		if !currentRule.Match(&metadata) {
+ 			continue
+@@ -410,11 +505,20 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+ 				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol)
+ 			}
+ 		case *R.RuleActionRouteOptions:
++			if (action.OverrideAddress.IsValid() || action.OverridePort > 0) && !metadata.RouteOriginalDestination.IsValid() {
++				metadata.RouteOriginalDestination = metadata.Destination
++			}
+ 			applyRouteOptionsOverride(&metadata, action)
+ 		case *R.RuleActionRoute:
++			if (action.OverrideAddress.IsValid() || action.OverridePort > 0) && !metadata.RouteOriginalDestination.IsValid() {
++				metadata.RouteOriginalDestination = metadata.Destination
++			}
+ 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
+-			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
++			return r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, currentRule, action.Outbound)
+ 		case *R.RuleActionBypass:
++			if (action.OverrideAddress.IsValid() || action.OverridePort > 0) && !metadata.RouteOriginalDestination.IsValid() {
++				metadata.RouteOriginalDestination = metadata.Destination
++			}
+ 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
+ 			if action.Outbound == "" {
+ 				if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
+@@ -423,9 +527,9 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+ 				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
+ 			}
+ 			if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
+-				return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
++				return r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, currentRule, action.Outbound)
+ 			}
+-			result := r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
++			result := r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, currentRule, action.Outbound)
+ 			if result.Action != adapter.PreMatchFlow {
+ 				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
+ 			}
+@@ -455,7 +559,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+ 			return continueResult
+ 		}
+ 	}
+-	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
++	return r.preMatchFlow(ctx, reloadGen, preSniff, preDest, &metadata, packetDestination, nil, "")
+ }
+ 
+ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R.RuleActionRouteOptions) {
+@@ -478,23 +582,23 @@ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R
+ 	}
+ }
+ 
+-func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
++func (r *Router) preMatchFlow(ctx context.Context, reloadGen uint64, preSniff sniffSnapshot, preDest M.Socksaddr, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
+ 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
+-	var outbound adapter.Outbound
++	var selectedOutbound adapter.Outbound
+ 	if outboundTag == "" {
+-		outbound = r.outbound.Default()
++		selectedOutbound = r.outbound.Default()
+ 	} else {
+ 		var loaded bool
+-		outbound, loaded = r.outbound.Outbound(outboundTag)
++		selectedOutbound, loaded = r.outbound.Outbound(outboundTag)
+ 		if !loaded {
+ 			return continueResult
+ 		}
+ 	}
+-	chain, err := resolveOutbound(outbound, metadata.Network)
++	chain, err := resolveOutbound(selectedOutbound, metadata.Network)
+ 	if err != nil {
+ 		return continueResult
+ 	}
+-	outbound = chain[len(chain)-1]
++	outbound := chain[len(chain)-1]
+ 	flowOutbound, isFlowOutbound := outbound.(adapter.FlowOutbound)
+ 	if !isFlowOutbound {
+ 		return continueResult
+@@ -546,10 +650,28 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
+ 	}
+ 	metadata.OutboundChain = chain
+ 	metadataCopy := *metadata
++	postSniff := sniffSnapshot{
++		protocol: metadataCopy.Protocol,
++		domain:   metadataCopy.Domain,
++		client:   metadataCopy.Client,
++	}
++	matchMeta := metadataCopy
++	matchMeta.Protocol = preSniff.protocol
++	matchMeta.Domain = preSniff.domain
++	matchMeta.Client = preSniff.client
++	if matchMeta.RouteOriginalDestination.IsValid() {
++		matchMeta.Destination = matchMeta.RouteOriginalDestination
++		matchMeta.RouteOriginalDestination = M.Socksaddr{}
++	}
++	if !metadataCopy.FakeIP && !preDest.IsDomain() && matchMeta.Destination.IsDomain() {
++		matchMeta.Destination = preDest
++	}
++	effectiveDest := metadataCopy.Destination
+ 	result.NewTracker = func() tun.FlowTracker {
+ 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
+-		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+2)
++		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
+ 		flowTrackers = append(flowTrackers, newFlowLogger(ctx, r.logger, metadataCopy, outbound))
++		flowTrackers = append(flowTrackers, newReloadFlowTracker(r, reloadGen, matchMeta, postSniff, effectiveDest, selectedOutbound, chain))
+ 		flowInterrupter := newFlowInterrupter(chain)
+ 		if flowInterrupter != nil {
+ 			flowTrackers = append(flowTrackers, flowInterrupter)
+@@ -629,7 +751,7 @@ func (r *Router) matchRule(
+ 	}
+ 
+ match:
+-	for currentRuleIndex, currentRule := range r.rules {
++	for currentRuleIndex, currentRule := range r.Rules() {
+ 		metadata.ResetRuleCache()
+ 		if !currentRule.Match(metadata) {
+ 			continue
+diff --git a/route/router.go b/route/router.go
+index 0673dde..856b9fc 100644
+--- a/route/router.go
++++ b/route/router.go
+@@ -4,6 +4,9 @@ import (
+ 	"context"
+ 	"os"
+ 	"runtime"
++	"slices"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -15,7 +18,9 @@ import (
+ 	R "github.com/sagernet/sing-box/route/rule"
+ 	"github.com/sagernet/sing/common"
+ 	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
+ 	"github.com/sagernet/sing/common/task"
++	"github.com/sagernet/sing/common/x/list"
+ 	"github.com/sagernet/sing/contrab/freelru"
+ 	"github.com/sagernet/sing/contrab/maphash"
+ 	"github.com/sagernet/sing/service"
+@@ -24,6 +29,22 @@ import (
+ 
+ var _ adapter.Router = (*Router)(nil)
+ 
++type sniffSnapshot struct {
++	protocol string
++	domain   string
++	client   string
++}
++
++type activeRouteConn struct {
++	metadata         adapter.InboundContext
++	postSniff        sniffSnapshot
++	effectiveDest    M.Socksaddr
++	selectedOutbound adapter.Outbound
++	outboundChain    []adapter.Outbound
++	closer           func()
++	element          *list.Element[*activeRouteConn]
++}
++
+ type Router struct {
+ 	ctx               context.Context
+ 	logger            log.ContextLogger
+@@ -34,7 +55,10 @@ type Router struct {
+ 	connection        adapter.ConnectionManager
+ 	network           adapter.NetworkManager
+ 	httpClientManager adapter.HTTPClientManager
+-	rules             []adapter.Rule
++	rules             atomic.Pointer[[]adapter.Rule]
++	reloadGen         atomic.Uint64
++	activeAccess      sync.Mutex
++	activeConns       list.List[*activeRouteConn]
+ 	needFindProcess   bool
+ 	needFindNeighbor  bool
+ 	leaseFiles        []string
+@@ -50,7 +74,7 @@ type Router struct {
+ }
+ 
+ func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
+-	return &Router{
++	r := &Router{
+ 		ctx:               ctx,
+ 		logger:            logFactory.NewLogger("router"),
+ 		inbound:           service.FromContext[adapter.InboundManager](ctx),
+@@ -60,7 +84,6 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
+ 		connection:        service.FromContext[adapter.ConnectionManager](ctx),
+ 		network:           service.FromContext[adapter.NetworkManager](ctx),
+ 		httpClientManager: service.FromContext[adapter.HTTPClientManager](ctx),
+-		rules:             make([]adapter.Rule, 0, len(options.Rules)),
+ 		ruleSetMap:        make(map[string]adapter.RuleSet),
+ 		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess,
+ 		needFindNeighbor:  hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
+@@ -68,20 +91,17 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
+ 		pauseManager:      service.FromContext[pause.Manager](ctx),
+ 		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
+ 	}
++	empty := make([]adapter.Rule, 0, len(options.Rules))
++	r.rules.Store(&empty)
++	return r
+ }
+ 
+ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) error {
+-	for i, options := range rules {
+-		err := R.ValidateNoNestedRuleActions(options)
+-		if err != nil {
+-			return E.Cause(err, "parse rule[", i, "]")
+-		}
+-		rule, err := R.NewRule(r.ctx, r.logger, options, false)
+-		if err != nil {
+-			return E.Cause(err, "parse rule[", i, "]")
+-		}
+-		r.rules = append(r.rules, rule)
++	built, err := r.PrepareRules(rules)
++	if err != nil {
++		return err
+ 	}
++	r.rules.Store(&built)
+ 	for i, options := range ruleSets {
+ 		for _, tag := range options.Tag {
+ 			if _, exists := r.ruleSetMap[tag]; exists {
+@@ -205,8 +225,16 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 			r.processCache = processCache
+ 		}
+ 	case adapter.StartStatePostStart:
+-		for i, rule := range r.rules {
+-			scope.Add(rule.Close)
++		scope.Add(func() error {
++			var err error
++			for i, rule := range r.Rules() {
++				err = E.Append(err, rule.Close(), func(e error) error {
++					return E.Cause(e, "close rule[", i, "]")
++				})
++			}
++			return err
++		})
++		for i, rule := range r.Rules() {
+ 			monitor.Start("initialize rule[", i, "]")
+ 			err := rule.Start()
+ 			monitor.Finish()
+@@ -233,7 +261,193 @@ func (r *Router) RuleSet(tag string) (adapter.RuleSet, bool) {
+ }
+ 
+ func (r *Router) Rules() []adapter.Rule {
+-	return r.rules
++	p := r.rules.Load()
++	if p == nil {
++		return nil
++	}
++	return *p
++}
++
++func (r *Router) PrepareRules(rules []option.Rule) ([]adapter.Rule, error) {
++	prepared := make([]adapter.Rule, 0, len(rules))
++	for i, options := range rules {
++		err := R.ValidateNoNestedRuleActions(options)
++		if err != nil {
++			for _, rule := range prepared {
++				_ = rule.Close()
++			}
++			return nil, E.Cause(err, "parse rule[", i, "]")
++		}
++		rule, err := R.NewRule(r.ctx, r.logger, options, false)
++		if err != nil {
++			for _, built := range prepared {
++				_ = built.Close()
++			}
++			return nil, E.Cause(err, "parse rule[", i, "]")
++		}
++		prepared = append(prepared, rule)
++	}
++	return prepared, nil
++}
++
++func (r *Router) SwapRules(newRules []adapter.Rule) ([]adapter.Rule, error) {
++	for i, rule := range newRules {
++		err := rule.Start()
++		if err != nil {
++			for _, built := range newRules {
++				_ = built.Close()
++			}
++			return nil, E.Cause(err, "initialize rule[", i, "]")
++		}
++	}
++	old := r.rules.Swap(&newRules)
++	if old == nil {
++		return nil, nil
++	}
++	return *old, nil
++}
++
++func (r *Router) registerActiveConn(gen uint64, entry *activeRouteConn) (func(), bool) {
++	r.activeAccess.Lock()
++	if r.reloadGen.Load() != gen && r.shouldCloseAfterReload(entry) {
++		r.activeAccess.Unlock()
++		return nil, false
++	}
++	entry.element = r.activeConns.PushBack(entry)
++	r.activeAccess.Unlock()
++	return func() {
++		r.activeAccess.Lock()
++		if entry.element != nil {
++			r.activeConns.Remove(entry.element)
++			entry.element = nil
++		}
++		r.activeAccess.Unlock()
++	}, true
++}
++
++// CloseChangedConnections closes every active routed connection whose outbound
++// chain contains a replaced/removed outbound instance or whose routing decision
++// under the current rules no longer matches its original outbound/destination.
++// Untouched connections stay open.
++func (r *Router) CloseChangedConnections() int {
++	r.activeAccess.Lock()
++	r.reloadGen.Add(1)
++	var closers []func()
++	for element := r.activeConns.Front(); element != nil; {
++		next := element.Next()
++		entry := element.Value
++		if r.shouldCloseAfterReload(entry) {
++			r.activeConns.Remove(element)
++			entry.element = nil
++			closers = append(closers, entry.closer)
++		}
++		element = next
++	}
++	r.activeAccess.Unlock()
++	for _, closeFn := range closers {
++		closeFn()
++	}
++	return len(closers)
++}
++
++func (r *Router) shouldCloseAfterReload(entry *activeRouteConn) bool {
++	for _, ob := range entry.outboundChain {
++		live, ok := r.outbound.Outbound(ob.Tag())
++		if !ok || live != ob {
++			return true
++		}
++	}
++	evalMeta := entry.metadata
++	sniffed := false
++	var selectedRule adapter.Rule
++	for _, currentRule := range r.Rules() {
++		evalMeta.ResetRuleCache()
++		if !currentRule.Match(&evalMeta) {
++			continue
++		}
++		if sniffAction, isSniff := currentRule.Action().(*R.RuleActionSniff); isSniff && !sniffed {
++			if evalMeta.Protocol == "" && (entry.postSniff.protocol != "" || entry.postSniff.domain != "" || entry.postSniff.client != "") {
++				if len(sniffAction.SnifferNames) == 0 || slices.Contains(sniffAction.SnifferNames, entry.postSniff.protocol) {
++					sniffed = true
++					if entry.postSniff.protocol != "" {
++						evalMeta.Protocol = entry.postSniff.protocol
++					}
++					if entry.postSniff.domain != "" {
++						evalMeta.Domain = entry.postSniff.domain
++					}
++					if entry.postSniff.client != "" {
++						evalMeta.Client = entry.postSniff.client
++					}
++					if sniffAction.OverrideDestination && M.IsDomainName(evalMeta.Domain) {
++						evalMeta.Destination = M.Socksaddr{
++							Fqdn: evalMeta.Domain,
++							Port: evalMeta.Destination.Port,
++						}
++					}
++				}
++			}
++		}
++		var routeOptions *R.RuleActionRouteOptions
++		switch action := currentRule.Action().(type) {
++		case *R.RuleActionRoute:
++			routeOptions = &action.RuleActionRouteOptions
++		case *R.RuleActionRouteOptions:
++			routeOptions = action
++		case *R.RuleActionBypass:
++			if action.Outbound != "" {
++				routeOptions = &action.RuleActionRouteOptions
++			}
++		}
++		if routeOptions != nil {
++			applyRouteOptionsOverride(&evalMeta, routeOptions)
++		}
++		actionType := currentRule.Action().Type()
++		if actionType == C.RuleActionTypeRoute ||
++			actionType == C.RuleActionTypeReject ||
++			actionType == C.RuleActionTypeHijackDNS {
++			selectedRule = currentRule
++			break
++		}
++		if actionType == C.RuleActionTypeBypass {
++			bypassAction := currentRule.Action().(*R.RuleActionBypass)
++			if bypassAction.Outbound == "" {
++				continue
++			}
++			selectedRule = currentRule
++			break
++		}
++	}
++	var newOutbound adapter.Outbound
++	if selectedRule != nil {
++		switch action := selectedRule.Action().(type) {
++		case *R.RuleActionRoute:
++			var loaded bool
++			newOutbound, loaded = r.outbound.Outbound(action.Outbound)
++			if !loaded {
++				return true
++			}
++		case *R.RuleActionBypass:
++			if action.Outbound != "" {
++				var loaded bool
++				newOutbound, loaded = r.outbound.Outbound(action.Outbound)
++				if !loaded {
++					return true
++				}
++			}
++		case *R.RuleActionReject, *R.RuleActionHijackDNS:
++			return true
++		}
++	}
++	if newOutbound == nil {
++		newOutbound = r.outbound.Default()
++	}
++	if newOutbound != entry.selectedOutbound {
++		return true
++	}
++	if evalMeta.Destination != entry.effectiveDest {
++		return true
++	}
++	return false
+ }
+ 
+ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
+diff --git a/route/rule_conds.go b/route/rule_conds.go
+index 716a19b..ee8ce44 100644
+--- a/route/rule_conds.go
++++ b/route/rule_conds.go
+@@ -76,3 +76,7 @@ func hasLocalNeighborDNSServer(servers []option.DNSServerOptions) bool {
+ 	}
+ 	return false
+ }
++
++func RulesNeedFeatures(rules []option.Rule) (needProcess, needNeighbor, needWIFI bool) {
++	return hasRule(rules, isProcessRule), hasRule(rules, isNeighborRule), hasRule(rules, isWIFIRule)
++}
