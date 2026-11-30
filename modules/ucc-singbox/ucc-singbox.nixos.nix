@@ -276,6 +276,30 @@ let
   #                Any failure or egress regression rolls back under flock 9,
   #                records `rejected`, restarts the router on the previous
   #                config, reports `failed … rolled back`, and exits non-zero.
+  #
+  # Refused token: when the API answers 401/403 and nothing is stored, the
+  # start script writes "<boot_id> <sha256 of the token>" to $state/refused and
+  # the main unit's ExecCondition (refusedCondition) skips every further start
+  # for that same token in that same boot. Without it, Restart=on-failure +
+  # RestartSec=10 refetched a revoked token every ~12 s for days (zhangluo-lax,
+  # 11-27..11-30: 22,284 restarts, ~290 GET /config/<token> → 403 an hour).
+  # A new token (sops rotation), a reboot, or `rm $state/refused` gives it one
+  # fetch again; any successful fetch clears the record.
+  tokenHash = ''
+    ${pkgs.coreutils}/bin/sha256sum < "${config.sops.secrets.${cfg.tokenSecret}.path}" 2>/dev/null \
+      | ${pkgs.coreutils}/bin/cut -c1-64'';
+  refusedCondition = pkgs.writeShellScript "${serviceName}-refused-condition" ''
+    set -u
+    rec=${stateDir}/refused
+    [ -s "$rec" ] || exit 0
+    boot="$(cat /proc/sys/kernel/random/boot_id)"
+    tok="$(${tokenHash})"
+    if [ -n "$tok" ] && [ "$(cat "$rec")" = "$boot $tok" ]; then
+      echo "${serviceName}: the API refused this token (401/403) earlier this boot — not starting; a new token, a reboot or 'rm $rec' retries" >&2
+      exit 1
+    fi
+    exit 0
+  '';
   startScript = pkgs.writeShellScript "${serviceName}-start" ''
     set -eu
     umask 077
@@ -330,6 +354,7 @@ let
       why="fetched earlier this boot"
     elif fetch; then
       have_raw=1
+      rm -f "$state/refused"
     elif [ -s "$state/raw.json" ]; then
       say "fetch failed — rendering the stored fetch"
       cp "$state/raw.json" "$work/raw.json"
@@ -346,6 +371,10 @@ let
     elif [ -s "$state/config.json" ]; then
       say "$why — starting on the stored config"
     else
+      if ${pkgs.gnugrep}/bin/grep -qE 'returned error: 40[13]' "$work/err" 2>/dev/null; then
+        printf '%s %s\n' "$boot" "$(${tokenHash})" > "$state/refused"
+        say "the API refused the token — recorded; ExecCondition skips further starts for this token this boot"
+      fi
       fail "fetch failed and no config is stored: $(lastline)"
     fi
     printf '%s\n' "$boot" > "$state/boot_id"
@@ -1108,6 +1137,10 @@ in
         # Order: clear residue / kill legacy installer, the tun subnet rules,
         # then the start-only config script (decoupled from update/classifier/
         # onProfileRouteChange so update edits never mutate ExecStartPre).
+        # A token the API refused this boot is not refetched every RestartSec
+        # (refusedCondition above); exit 1 skips the start, which is neither a
+        # failure nor restarted.
+        ExecCondition = "${refusedCondition}";
         ExecStartPre = [
           "+${tunCleanup}"
           "+${tunSubnetRule}"
