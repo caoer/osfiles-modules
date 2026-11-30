@@ -131,10 +131,10 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1793419942,
-        "narHash": "sha256-NnjTmw/YcFIxCHtm3aG0Q1Zf9HdAfCiBzugxrYbyDPc=",
+        "lastModified": 1794597787,
+        "narHash": "sha256-acsLs85uEzOL0jRectT+gbbygPf861pa5hSn1uNc8s8=",
         "ref": "main",
-        "rev": "ead3a2ad6212eb072c8cf2a41eee2aa962643148",
+        "rev": "154da5688a74fba3ab83698a607851761743c158",
         "shallow": true,
         "type": "git",
         "url": "https://git.0xdao.app/caoer115/herdr"
