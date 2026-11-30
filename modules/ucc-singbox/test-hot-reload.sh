@@ -453,6 +453,7 @@ setup_real_case() {
   local name="$1" prev_cfg="$2" next_cfg="$3" is_active="$4" reload_rc="$5" journal_mode="$6" reap_rc="$7" egress_after="$8"
   local dir="$WORK_DIR/case-$name"
   mkdir -p "$dir/state"
+  printf 'test-boot test-tok-hash\n' > "$dir/state/refused"
   cp "$prev_cfg" "$dir/state/config.json"
   printf 'raw-prev-%s\n' "$name" > "$dir/state/raw.json"
   printf 'raw-next-%s\n' "$name" > "$dir/next.raw"
@@ -651,12 +652,13 @@ cmp -s "$WORK_DIR/base.json" "$WORK_DIR/case-s5/state/config.json" || fail "S5 c
 [ -s "$WORK_DIR/case-s5/state/rejected" ] || fail "S5 rejected stamp missing"
 pass "S5 (real updateScript): post-reload egress degradation -> restores prev config + rollback restart + rejected"
 
-# S6: Service inactive -> direct full restart (unlocked)
+# S6: Service inactive -> direct full restart (unlocked) + clears stale refused record
 setup_real_case s6 "$WORK_DIR/base.json" "$WORK_DIR/add.json" 3 0 started 0 "active 204 000"
 assert_eq "$(cat "$WORK_DIR/case-s6/result")" "applied" "S6 result"
 assert_contains "$(cat "$WORK_DIR/case-s6/events.log")" "systemctl:restart:lock=UNLOCKED" "S6 restart unlocked"
 if grep -q "reload" "$WORK_DIR/case-s6/systemctl.log"; then fail "S6 unexpectedly reloaded while inactive"; fi
-pass "S6 (real updateScript): inactive service -> direct full systemctl restart"
+[ ! -e "$WORK_DIR/case-s6/state/refused" ] || fail "S6 successful update fetch must clear refused record"
+pass "S6 (real updateScript): inactive service -> direct full systemctl restart and clears refused record"
 
 # S7 (P1-2): Pre-reload reap hook exits non-zero -> skips reload, falls back to full restart
 setup_real_case s7 "$WORK_DIR/add.json" "$WORK_DIR/base.json" 0 0 started 1 "active 204 000"
