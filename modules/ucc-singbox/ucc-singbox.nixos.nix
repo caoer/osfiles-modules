@@ -292,6 +292,7 @@ let
     set -u
     rec=${stateDir}/refused
     [ -s "$rec" ] || exit 0
+    [ -s "${stateDir}/config.json" ] && exit 0
     boot="$(cat /proc/sys/kernel/random/boot_id)"
     tok="$(${tokenHash})"
     if [ -n "$tok" ] && [ "$(cat "$rec")" = "$boot $tok" ]; then
@@ -550,6 +551,7 @@ let
     }
 
     fetch || fail "fetch: $(lastline)"
+    rm -f "$state/refused"
     if [ -s "$state/config.json" ] && same_renderer \
       && "$cmp_bin" -s "$work/raw.json" "$state/raw.json"; then
       say "config unchanged"

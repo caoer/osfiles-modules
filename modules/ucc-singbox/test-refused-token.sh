@@ -74,6 +74,13 @@ run_unit
 [ "$(fetches)" -eq 2 ] || fail "new token: want exactly 1 more fetch, got $(fetches)"
 pass "a new token gets exactly one more fetch, then is skipped again"
 
+# A stored config.json allows start even if a stale refused record exists
+echo '{}' > "$STATE/config.json"
+"$W/cond.sh" || fail "stored config.json must not be blocked by refusedCondition"
+rm -f "$STATE/config.json"
+if "$W/cond.sh" 2>/dev/null; then fail "without config.json, refusedCondition must still skip tok-B"; fi
+pass "a stored config.json is not blocked by a stale refused record"
+
 touch "$W/api-ok"; echo tok-C > "$TOK"; systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
 run_unit
 [ ! -e "$STATE/refused" ] || fail "a successful fetch must clear the record"
