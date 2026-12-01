@@ -23,6 +23,12 @@ for (const full of filesystem.listFiles()) {
     fs.symlinkSync(path.relative(path.dirname(out), path.join(dest, file.link)), out);
   } else if (file.unpacked && !fs.existsSync(path.join(`${archive}.unpacked`, name))) {
     skipped.push(name);
+  } else if (file.unpacked) {
+    // The header does not flag unpacked binaries executable (esbuild); the
+    // copy on disk carries the mode.
+    const src = path.join(`${archive}.unpacked`, name);
+    fs.copyFileSync(src, out);
+    fs.chmodSync(out, fs.statSync(src).mode & 0o777);
   } else {
     fs.writeFileSync(out, disk.readFileSync(filesystem, name, file));
     if (file.executable) fs.chmodSync(out, 0o755);
