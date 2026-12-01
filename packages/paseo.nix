@@ -11,6 +11,8 @@
 # libstdc++, wrap node with the same two entry points the source build had:
 #   bin/paseo-server  supervisor-entrypoint.js (systemd ExecStart)
 #   bin/paseo         the CLI
+# The built-in plugins (resources/builtin-plugins) go where the server loads
+# them (dist/server/builtin-plugins).
 # The desktop's web UI (resources/app-dist) is placed where the server looks
 # for its bundled web UI (dist/server/web-ui); it is served only when
 # features.webUi is enabled.
@@ -70,6 +72,10 @@ stdenv.mkDerivation rec {
 
     mkdir -p $lib/node_modules/@getpaseo/server/dist/server
     cp -r resources/app-dist $lib/node_modules/@getpaseo/server/dist/server/web-ui
+    # The built-in plugins (usage sources, extra providers) ship beside the
+    # asar in resources/builtin-plugins; the server loads each manifest from
+    # dist/server/builtin-plugins/<name>/paseo-plugin.json.
+    cp -r resources/builtin-plugins $lib/node_modules/@getpaseo/server/dist/server/builtin-plugins
 
     for pty in $lib/node_modules/node-pty/prebuilds/linux-x64/pty.node; do
       [ -f "$pty" ] || { echo "paseo: node-pty linux-x64 pty.node missing from the release" >&2; exit 1; }
