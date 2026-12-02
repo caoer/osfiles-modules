@@ -301,6 +301,23 @@ let
     fi
     exit 0
   '';
+  fleetRefusedCondition = pkgs.writeShellScript "${serviceName}-fleet-refused-condition" ''
+    set -u
+    boot="$(cat /proc/sys/kernel/random/boot_id)"
+    tok="$(${tokenHash})"
+    [ -n "$tok" ] || exit 0
+    for rec in ${stateDir}/fleet-refused ${stateDir}/refused; do
+      [ -s "$rec" ] || continue
+      if [ "$rec" = "${stateDir}/refused" ] && [ -s "${stateDir}/config.json" ]; then
+        continue
+      fi
+      if [ "$(cat "$rec")" = "$boot $tok" ]; then
+        echo "${serviceName}-fleet: the API refused this token (401/403) earlier this boot ($rec) — not starting; a new token, a reboot or 'rm $rec' retries" >&2
+        exit 1
+      fi
+    done
+    exit 0
+  '';
   startScript = pkgs.writeShellScript "${serviceName}-start" ''
     set -eu
     umask 077
@@ -355,7 +372,7 @@ let
       why="fetched earlier this boot"
     elif fetch; then
       have_raw=1
-      rm -f "$state/refused"
+      rm -f "$state/refused" "$state/fleet-refused"
     elif [ -s "$state/raw.json" ]; then
       say "fetch failed — rendering the stored fetch"
       cp "$state/raw.json" "$work/raw.json"
@@ -551,7 +568,7 @@ let
     }
 
     fetch || fail "fetch: $(lastline)"
-    rm -f "$state/refused"
+    rm -f "$state/refused" "$state/fleet-refused"
     if [ -s "$state/config.json" ] && same_renderer \
       && "$cmp_bin" -s "$work/raw.json" "$state/raw.json"; then
       say "config unchanged"
@@ -704,6 +721,7 @@ let
   fleetClient = pkgs.writeShellScript "${serviceName}-fleet-client" ''
     set -u
     jq=${pkgs.jq}/bin/jq
+    state=${stateDir}
     say() { echo "${serviceName}-fleet: $*" >&2; }
     coalesce_sec=${toString cfg.fleetCoalesceSeconds}
     coalesce_max_sec=${toString cfg.fleetCoalesceMaxWaitSeconds}
@@ -714,6 +732,7 @@ let
 
     res="$(mktemp)"
     trap 'rm -f "$res"' EXIT
+    got_rev=0
     # BEGIN UCC_SINGBOX_FLEET_CLIENT_LOOP
     eof=0
     while [ "$eof" = 0 ] && IFS= read -r frame; do
@@ -722,6 +741,7 @@ let
         say "ignored a frame without a rev"
         continue
       fi
+      got_rev=1
       # Coalesce close revs: wait up to coalesce_sec trailing (capped at
       # coalesce_max_sec total) for further revs before running one update for
       # the highest rev in the batch. Never call `read -t 0`: in bash it probes
@@ -772,6 +792,33 @@ let
       esac
     done
     # END UCC_SINGBOX_FLEET_CLIENT_LOOP
+    # BEGIN UCC_SINGBOX_FLEET_REFUSED_CHECK
+    if [ "$got_rev" = 1 ]; then
+      rm -f "$state/fleet-refused" 2>/dev/null || true
+    else
+      mkdir -p -m 0700 "$state" 2>/dev/null || true
+      boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+      tok="$(${tokenHash})"
+      if [ -n "$boot" ] && [ -n "$tok" ]; then
+        if [ -s "$state/refused" ] && [ "$(cat "$state/refused" 2>/dev/null || true)" = "$boot $tok" ]; then
+          printf '%s %s\n' "$boot" "$tok" > "$state/fleet-refused"
+          say "token already refused ($state/refused) — recorded $state/fleet-refused"
+        else
+          raw_tok="$(cat "${config.sops.secrets.${cfg.tokenSecret}.path}" 2>/dev/null || true)"
+          if [ -n "$raw_tok" ]; then
+            code="$(printf 'url = "%s"\n' "${cfg.apiUrl}/config/$raw_tok?type=singbox&preset=${apiPreset}" \
+              | ${pkgs.curl}/bin/curl -sS --max-time 15 --config - -o /dev/null -w '%{http_code}' 2>/dev/null || true)"
+            case "$code" in
+              401 | 403)
+                printf '%s %s\n' "$boot" "$tok" > "$state/fleet-refused"
+                say "the API refused the token ($code) — recorded; ExecCondition skips further fleet starts for this token this boot"
+                ;;
+            esac
+          fi
+        fi
+      fi
+    fi
+    # END UCC_SINGBOX_FLEET_REFUSED_CHECK
     say "socket closed"
   '';
 
@@ -1199,6 +1246,7 @@ in
       wantedBy = [ "multi-user.target" ];
       startLimitIntervalSec = 0;
       serviceConfig = {
+        ExecCondition = "${fleetRefusedCondition}";
         ExecStart = "${pkgs.websocat}/bin/websocat --text --linemode-strip-newlines --exit-on-eof --ping-interval 30 --ping-timeout 90 ${fleetUrl} exec:${fleetClient}";
         # Fixed 10 s on purpose: systemd's restart counter does not reset
         # on a healthy run, so a RestartSteps backoff would hold every

@@ -86,3 +86,95 @@ run_unit
 [ ! -e "$STATE/refused" ] || fail "a successful fetch must clear the record"
 [ "$(systemctl --user show -p ActiveState --value "$UNIT")" = active ] || fail "unit should run after a good fetch"
 pass "a successful fetch clears the record and the unit runs"
+
+# --- Fleet unit refused-token guard (Restart=always + ExecCondition) ---
+FUNIT="ucc-singbox-fleet-refused-test-$$"
+cleanup_all() {
+  systemctl --user stop "$FUNIT" >/dev/null 2>&1 || true
+  systemctl --user reset-failed "$FUNIT" >/dev/null 2>&1 || true
+  cleanup
+}
+trap cleanup_all EXIT
+
+awk '/fleetRefusedCondition = pkgs.writeShellScript/{f=1;next} f&&/^  '"''"';$/{exit} f' "$MODULE_NIX" \
+  | sed -e "s|\${stateDir}|$STATE|g" -e "s#\${tokenHash}#$HASH_CMD#g" -e 's|\${serviceName}|test|g' \
+  > "$W/fcond.body"
+grep -q 'fleet-refused' "$W/fcond.body" || fail "could not cut fleetRefusedCondition from the module"
+{ echo '#!/usr/bin/env bash'; cat "$W/fcond.body"; } > "$W/fcond.sh"
+
+# Fake curl for fleet probe: returns the HTTP code stored in $W/probe-code
+cat > "$W/fake-curl" <<EOF
+#!/usr/bin/env bash
+cat >/dev/null
+cat "$W/probe-code"
+EOF
+chmod +x "$W/fake-curl" "$W/fcond.sh"
+
+sed -n '/# BEGIN UCC_SINGBOX_FLEET_REFUSED_CHECK/,/# END UCC_SINGBOX_FLEET_REFUSED_CHECK/p' "$MODULE_NIX" \
+  | sed -e "s#\${tokenHash}#$HASH_CMD#g" \
+        -e "s|\${config.sops.secrets.\${cfg.tokenSecret}.path}|$TOK|g" \
+        -e "s|\${cfg.apiUrl}|https://example.invalid|g" \
+        -e "s|\${apiPreset}|tun-us|g" \
+        -e "s|\${pkgs.curl}/bin/curl|$W/fake-curl|g" \
+  > "$W/fcheck.body"
+grep -q 'fleet-refused' "$W/fcheck.body" || fail "could not cut fleet refused check from the module"
+
+cat > "$W/fleet.sh" <<EOF
+#!/usr/bin/env bash
+set -u
+state="$STATE"
+say() { echo "test-fleet: \$*" >&2; }
+echo connect >> "$W/fconnects"
+got_rev="\$(cat "$W/got-rev" 2>/dev/null || echo 0)"
+$(sed 's/^    //' "$W/fcheck.body")
+EOF
+chmod +x "$W/fleet.sh"
+
+fconnects() { [ -f "$W/fconnects" ] && wc -l < "$W/fconnects" || echo 0; }
+run_fleet() {
+  systemctl --user stop "$FUNIT" >/dev/null 2>&1 || true
+  systemctl --user reset-failed "$FUNIT" >/dev/null 2>&1 || true
+  systemd-run --user --unit="$FUNIT" -p "ExecCondition=$W/fcond.sh" \
+    -p Restart=always -p RestartSec=1 "$W/fleet.sh" >/dev/null 2>&1 || true
+  sleep 4
+}
+
+# 6. $state/refused with no config.json blocks -fleet before any connect
+rm -f "$STATE/config.json" "$STATE/refused" "$STATE/fleet-refused" "$W/fconnects"
+echo tok-F1 > "$TOK"
+printf '%s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$(sha256sum < "$TOK" | cut -c1-64)" > "$STATE/refused"
+run_fleet
+[ "$(fconnects)" -eq 0 ] || fail "fleet with \$state/refused: want 0 connects, got $(fconnects)"
+pass "fleet unit skips start when main refused record exists without config.json"
+
+# 7. With stored config.json, 0-rev close + 401 probe records fleet-refused and stops Restart=always loop
+echo '{}' > "$STATE/config.json"
+echo 0 > "$W/got-rev"
+echo 401 > "$W/probe-code"
+run_fleet
+[ "$(fconnects)" -eq 1 ] || fail "fleet 401: want 1 connect, got $(fconnects)"
+journalctl --user -u "$FUNIT" --no-pager | grep -q "Skipped due to 'exec-condition'" || fail "fleet 401: restart was not skipped by ExecCondition"
+[ "$(systemctl --user show -p ActiveState --value "$FUNIT")" = inactive ] || fail "fleet 401: unit not inactive"
+[ "$(cat "$STATE/fleet-refused")" = "$(cat /proc/sys/kernel/random/boot_id) $(sha256sum < "$TOK" | cut -c1-64)" ] || fail "fleet-refused record shape"
+pass "fleet 0-rev close + 401 probe stops Restart=always loop via ExecCondition"
+
+# 8. Transient 503 outage does NOT record fleet-refused
+echo tok-F2 > "$TOK"
+echo 503 > "$W/probe-code"
+rm -f "$W/fconnects" "$STATE/fleet-refused" "$STATE/refused"
+run_fleet
+[ ! -e "$STATE/fleet-refused" ] || fail "transient 503 must not write fleet-refused"
+[ "$(fconnects)" -ge 2 ] || fail "transient 503 should keep retrying, got $(fconnects)"
+systemctl --user stop "$FUNIT" >/dev/null 2>&1 || true
+pass "transient 503 outage does not trip fleet-refused guard"
+
+# 9. New token passes fleetRefusedCondition even when old token is in fleet-refused, and got_rev=1 clears it
+echo tok-F1 > "$TOK"
+printf '%s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$(sha256sum < "$TOK" | cut -c1-64)" > "$STATE/fleet-refused"
+if "$W/fcond.sh" 2>/dev/null; then fail "tok-F1 must be skipped by fleetRefusedCondition"; fi
+echo tok-F3 > "$TOK"
+"$W/fcond.sh" || fail "rotated token tok-F3 must pass fleetRefusedCondition"
+echo 1 > "$W/got-rev"
+"$W/fleet.sh"
+[ ! -e "$STATE/fleet-refused" ] || fail "receiving a rev frame must clear fleet-refused"
+pass "token rotation passes fleetRefusedCondition and rev frame clears fleet-refused"
