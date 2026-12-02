@@ -26,7 +26,7 @@
 | { action: "route", process_path_regex: [$node],
     domain_suffix: ["chatgpt.com", "openai.com"], outbound: $hoots } as $codex
 | { action: "reject", domain_suffix: ["anthropic.com", "claude.ai", "claude.com"],
-    ip_cidr: ["160.79.104.0/24", "2607:6bc0::/48"] } as $anthropic
+    ip_cidr: ["160.79.104.0/23", "2607:6bc0::/48", "2607:6bc0:11::/48"] } as $anthropic
 | { action: "route", process_path_regex: [".*"], outbound: "direct" } as $found
 | any(.outbounds[]?; .tag == $hoots) as $haveHoots
 | [(.route.rules // [])[] | select(. != $codex and . != $anthropic and . != $found)] as $base
