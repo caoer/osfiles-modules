@@ -83,11 +83,11 @@ let
 in
 stdenv.mkDerivation rec {
   pname = "orca";
-  version = "1.4.292";
+  version = "1.4.295";
 
   src = fetchurl {
     url = "https://github.com/stablyai/orca/releases/download/v${version}/orca-ide_${version}_amd64.deb";
-    hash = "sha256-tjotlCuyfJyRa6f7AHDjCZWFu6eXn/tOLkdlWQykT80=";
+    hash = "sha256-A8zR9rKDf/D9ZjdGK84pes29SZkA79LC4i0DxO3/s24=";
   };
 
   nativeBuildInputs = [
