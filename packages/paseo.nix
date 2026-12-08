@@ -37,11 +37,11 @@ let
 in
 stdenv.mkDerivation rec {
   pname = "paseo";
-  version = "0.20.0";
+  version = "0.20.2";
 
   src = fetchurl {
     url = "https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-${version}-x64.tar.gz";
-    hash = "sha256-3ptiqR1CS5UHjyoUfEspLJEBT2osS3Ub0CSuMoQGZgI=";
+    hash = "sha256-sx5/BWmWxRGst8a9aLEUW1ba7OQXIzA/sNizUPOoYSA=";
   };
 
   nativeBuildInputs = [
