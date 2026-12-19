@@ -469,16 +469,14 @@ let
   # user-env/user-override overrides) while leaving token management to
   # `shellkit mcp start` unless explicitly set in user-env/user-override.
   shellkitStartScript = pkgs.writeShellScript "shellkit-mcp-start" ''
-    if [ -f "$HOME/.local/share/ucc/default-env.sh" ]; then
-      . "$HOME/.local/share/ucc/default-env.sh"
-      unset SHELLKIT_MCP_TOKEN
+    [ -f "$HOME/.local/share/ucc/default-env.sh" ] && . "$HOME/.local/share/ucc/default-env.sh"
+    unset SHELLKIT_MCP_TOKEN SHELLKIT_MCP_PORT
+    if [ -r "$HOME/.local/state/shellkit/port" ]; then
+      SHELLKIT_MCP_PORT="$(${pkgs.coreutils}/bin/tr -dc '0-9' < "$HOME/.local/state/shellkit/port" || true)"
     fi
     for f in user-env.sh user-override.sh; do
       [ -f "$HOME/.local/share/ucc/$f" ] && . "$HOME/.local/share/ucc/$f"
     done
-    if [ -z "''${SHELLKIT_MCP_PORT:-}" ] && [ -r "$HOME/.local/state/shellkit/port" ]; then
-      SHELLKIT_MCP_PORT="$(${pkgs.coreutils}/bin/tr -dc '0-9' < "$HOME/.local/state/shellkit/port" || true)"
-    fi
     export SHELLKIT_MCP_PORT="''${SHELLKIT_MCP_PORT:-19222}"
     exec "$HOME/.local/bin/shellkit" mcp start -p "$SHELLKIT_MCP_PORT"
   '';
