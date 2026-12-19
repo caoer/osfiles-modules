@@ -464,6 +464,66 @@ let
       Install.WantedBy = [ "default.target" ];
     };
 
+  # Start wrapper for shellkit-mcp.service: sources the user's UCC env chain
+  # (picking up SHELLKIT_MCP_PORT from ~/.local/state/shellkit/port and any
+  # user-env/user-override overrides) while leaving token management to
+  # `shellkit mcp start` unless explicitly set in user-env/user-override.
+  shellkitStartScript = pkgs.writeShellScript "shellkit-mcp-start" ''
+    if [ -f "$HOME/.local/share/ucc/default-env.sh" ]; then
+      . "$HOME/.local/share/ucc/default-env.sh"
+      unset SHELLKIT_MCP_TOKEN
+    fi
+    for f in user-env.sh user-override.sh; do
+      [ -f "$HOME/.local/share/ucc/$f" ] && . "$HOME/.local/share/ucc/$f"
+    done
+    if [ -z "''${SHELLKIT_MCP_PORT:-}" ] && [ -r "$HOME/.local/state/shellkit/port" ]; then
+      SHELLKIT_MCP_PORT="$(${pkgs.coreutils}/bin/tr -dc '0-9' < "$HOME/.local/state/shellkit/port" || true)"
+    fi
+    export SHELLKIT_MCP_PORT="''${SHELLKIT_MCP_PORT:-19222}"
+    exec "$HOME/.local/bin/shellkit" mcp start -p "$SHELLKIT_MCP_PORT"
+  '';
+
+  # Store-backed user unit for shellkit MCP (one per osf.ucc user). Matches
+  # install_shellkit's unit semantics (Type=forking, PIDFile, Restart=on-failure)
+  # so fleet-state reads the unit from /nix/store rather than as undeclared local
+  # state.
+  shellkitUserUnit =
+    name:
+    let
+      home = homeOf name;
+      unitPath = lib.concatStringsSep ":" [
+        "${home}/.local/bin"
+        "${home}/.local/share/ucc/bin"
+        "/run/wrappers/bin"
+        "/etc/profiles/per-user/${name}/bin"
+        "/run/current-system/sw/bin"
+      ];
+    in
+    {
+      Unit = {
+        Description = "shellkit MCP server (ucc) for ${name}";
+        # Environment names nixpkgs store paths, so every nixpkgs bump changes
+        # the unit; keep-old leaves the running server to the installer, which
+        # restarts it through this unit on a new release.
+        X-SwitchMethod = "keep-old";
+        After = [ "network-online.target" ];
+        ConditionPathExists = "%h/.local/bin/shellkit";
+      };
+      Service = {
+        Type = "forking";
+        PIDFile = "%h/.local/state/shellkit/mcp.pid";
+        WorkingDirectory = "%h";
+        # Reclaim a detached server started outside the unit so `mcp start`
+        # adopts it into this cgroup.
+        ExecStartPre = "-%h/.local/bin/shellkit mcp stop";
+        ExecStart = "${shellkitStartScript}";
+        Restart = "on-failure";
+        RestartSec = 5;
+        Environment = lib.mapAttrsToList (k: v: "${k}=${v}") (nixLdEnvironment // { PATH = unitPath; });
+      };
+      Install.WantedBy = [ "default.target" ];
+    };
+
   settingsUnits = lib.mapAttrs' (
     name: ucfg:
     lib.nameValuePair "agent-claude-settings-${name}" {
@@ -572,6 +632,11 @@ in
       systemd.user.services.ucc-update = lib.mkIf (daemonInUserUnit name ucfg) (
         installerUserUnit name ucfg
       );
+      systemd.user.services.shellkit-mcp = shellkitUserUnit name;
+      # Replace any imperative unit file or `systemctl --user enable` symlink
+      # left by install_shellkit without failing HM's collision check.
+      xdg.configFile."systemd/user/shellkit-mcp.service".force = true;
+      xdg.configFile."systemd/user/default.target.wants/shellkit-mcp.service".force = true;
       osf.ucc = {
         enable = true;
         systemPromptSource = ucfg.systemPromptSource;
