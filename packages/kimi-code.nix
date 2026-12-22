@@ -1,5 +1,5 @@
 # kimi-code — Moonshot AI terminal agent CLI (prebuilt binary).
-# PINNED to 2.1.1: tracks https://code.kimi.com/kimi-code/latest.
+# PINNED to 2.10.2: tracks https://code.kimi.com/kimi-code/latest.
 # Bump `version` + platform hashes from the release manifest on each update:
 #   https://code.kimi.com/kimi-code/binaries/<ver>/manifest.json
 {
@@ -26,25 +26,25 @@ let
     doCheck = false;
   });
 
-  version = "2.1.1";
+  version = "2.10.2";
 
   # Manifest platform keys → nix system + SRI hashes (sha256 of the raw binary).
   assets = {
     "aarch64-darwin" = {
       platform = "darwin-arm64";
-      hash = "sha256-S6tvlsLCiTaLfwWgT2ZzfFOlnOdA+TLY8UkkBYR1jvs=";
+      hash = "sha256-pJQ/OcNQLmTQfIkd/pddESN1W3w8qJGdYu2EdEsv4Xc=";
     };
     "x86_64-darwin" = {
       platform = "darwin-x64";
-      hash = "sha256-7TIVr27riXnJnb4HYUhO2PCBmO8PbKF4Vjf2CxRjypU=";
+      hash = "sha256-vgUkItynRrx1R5BtAKW3zZFKP3ccKbPCdPN+CSRZybE=";
     };
     "aarch64-linux" = {
       platform = "linux-arm64";
-      hash = "sha256-i8wKImeg7LH/SMrShPfjZFKKAVmPONaW7BuqawaaiMg=";
+      hash = "sha256-3ARKm1h+18bLRy3gesH0aJ5G5BEd6f1+DoU1w1NXFwE=";
     };
     "x86_64-linux" = {
       platform = "linux-x64";
-      hash = "sha256-ZvR1NuQLArsdV3zdMkdo9z05uLlHLgyhQOc9jiJc194=";
+      hash = "sha256-Lv9LVYz33qlo9OhsyxYQG9EJ2XuTlD+QFz/40uojEsQ=";
     };
   };
 
