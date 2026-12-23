@@ -107,9 +107,11 @@ let
           runs UCC as the one shared identity, which rides in the image, so
           the boot-time fetch is off (ucc-update-<user> is masked), the
           per-owner copies of the token and the encryption password are not
-          declared as sops secrets, and ENCRYPTION_PASSWORD is not exported
-          into the user's shells. The settings sync and the home layer are
-          the same either way.
+          declared as sops secrets, ENCRYPTION_PASSWORD is not exported into
+          the user's shells, and the store-backed shellkit-mcp.service user
+          unit is omitted (the host's image unit owns starting shellkit and
+          ccc-statusd after seeding default-env.sh and user-env.sh). The
+          settings sync and the home layer are the same either way.
         '';
       };
       daemonUserUnit = lib.mkOption {
@@ -630,11 +632,13 @@ in
       systemd.user.services.ucc-update = lib.mkIf (daemonInUserUnit name ucfg) (
         installerUserUnit name ucfg
       );
-      systemd.user.services.shellkit-mcp = shellkitUserUnit name;
+      systemd.user.services.shellkit-mcp = lib.mkIf ucfg.bootFetch (shellkitUserUnit name);
       # Replace any imperative unit file or `systemctl --user enable` symlink
       # left by install_shellkit without failing HM's collision check.
-      xdg.configFile."systemd/user/shellkit-mcp.service".force = true;
-      xdg.configFile."systemd/user/default.target.wants/shellkit-mcp.service".force = true;
+      xdg.configFile = lib.mkIf ucfg.bootFetch {
+        "systemd/user/shellkit-mcp.service".force = true;
+        "systemd/user/default.target.wants/shellkit-mcp.service".force = true;
+      };
       osf.ucc = {
         enable = true;
         systemPromptSource = ucfg.systemPromptSource;
