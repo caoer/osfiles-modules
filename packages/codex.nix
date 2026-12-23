@@ -15,13 +15,13 @@
 }:
 
 let
-  version = "0.179.0";
+  version = "0.180.0";
 
   assets = {
     "x86_64-linux" = {
       npmPlatform = "linux-x64";
       target = "x86_64-unknown-linux-musl";
-      sha256 = "0428iv8cak3ahna835b9d302a8fgyx520swkhxl1gxjcxjj4c26k";
+      sha256 = "0wa5nid0hiwwjfy7m630vi7s41b6lbrxlw6q956mr4k50rry8z13";
     };
   };
 
