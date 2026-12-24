@@ -311,21 +311,35 @@ in
       paseoHome = "${home}/.paseo";
       # A discovered profile provider runs through this guard: paseo starts
       # every provider's command when its daemon starts and when a client asks
-      # for the provider list, and a Claude subscription profile with no login
-      # on this host only opens a session that cannot authenticate. The guard
-      # refuses (exit 78) a profile whose .env and settings.json set none of
-      # ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_BASE_URL and that
-      # has no .credentials.json; it is read at each start, so a credential the
-      # sync writes later is used at once. macOS keeps the login in the
-      # Keychain: there the launcher always runs.
+      # for the provider list, and a Claude subscription profile with no live
+      # login on this host only opens a session that cannot authenticate. The
+      # guard refuses (exit 78) a profile whose .env and settings.json set none
+      # of ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_BASE_URL when:
+      # - .credentials.json is absent,
+      # - .credsync-dead.json exists (revoked/dead token), or
+      # - .credentials.json carries empty accessToken and refreshToken.
+      # Checked on each start, so a fresh login is picked up immediately.
+      # macOS keeps the login in the Keychain: there only .credsync-dead.json
+      # blocks launch.
       loginGuard = pkgs.writeShellScript "ucc-login-guard" ''
         w=$1
         n=''${w##*/ucc-}
         d=''${w%/bin/*}/profiles/$n
-        if [ "$(${pkgs.coreutils}/bin/uname -s)" != Darwin ] && [ -d "$d" ] && [ ! -e "$d/.credentials.json" ] \
-          && ! ${pkgs.gnugrep}/bin/grep -qsE 'ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)' "$d/.env" "$d/settings.json"; then
-          echo "ucc-login-guard: profile $n has no login on this host" >&2
-          exit 78
+        if [ -d "$d" ] && ! ${pkgs.gnugrep}/bin/grep -qsE 'ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)' "$d/.env" "$d/settings.json"; then
+          if [ -e "$d/.credsync-dead.json" ]; then
+            echo "ucc-login-guard: profile $n is marked dead (.credsync-dead.json)" >&2
+            exit 78
+          fi
+          if [ "$(${pkgs.coreutils}/bin/uname -s)" != Darwin ]; then
+            if [ ! -e "$d/.credentials.json" ]; then
+              echo "ucc-login-guard: profile $n has no login on this host" >&2
+              exit 78
+            fi
+            if ! ${pkgs.jq}/bin/jq -e '((.claudeAiOauth.accessToken // .accessToken // "") != "") or ((.claudeAiOauth.refreshToken // .refreshToken // "") != "")' "$d/.credentials.json" >/dev/null 2>&1; then
+              echo "ucc-login-guard: profile $n has empty OAuth tokens" >&2
+              exit 78
+            fi
+          fi
         fi
         exec "$@"
       '';
@@ -349,10 +363,18 @@ in
       # Discover additional wrappers → extends claude
       # Only include actual profile launchers (comment line: "Launch Claude Code with … profile").
       # Skips utilities: ucc-*-cli, ucc-*-ip, ucc-source-*, ucc-sdk, ucc-cli, ucc-codexd.
+      # Also skips individual Claude subscription (OAuth) profiles: Paseo's
+      # provider-snapshot-manager runs 30-minute model discovery across every
+      # enabled provider on every host, which would otherwise launch 19+
+      # headless Claude Code sessions per account per hour across the fleet.
+      # Claude subscription work uses the default "claude" (ucc-auto) provider;
+      # explicit providerOverrides still work if a host pins one.
+      UCC_PROFILES="''${UCC_BIN%/bin}/profiles"
       if [ -d "$UCC_BIN" ]; then
         for wrapper in "$UCC_BIN"/ucc-*; do
           [ -x "$wrapper" ] || continue
-          wname="''${wrapper##*/ucc-}"
+          rawname="''${wrapper##*/ucc-}"
+          wname="$rawname"
           # paseo requires provider IDs matching /^[a-z][a-z0-9-]*$/. Lowercase
           # + underscores->hyphens, then SKIP anything still invalid. A single
           # bad id (e.g. a stray path-derived profile "Users" -> "Users") makes
@@ -371,6 +393,14 @@ in
 
           # Only profile launchers — verified by the header comment the installer writes
           if ! ${pkgs.gnused}/bin/sed -n '2p' "$wrapper" | ${pkgs.gnugrep}/bin/grep -q "Launch Claude Code with"; then
+            continue
+          fi
+
+          # Skip individual Claude subscription (OAuth) profiles — keep only
+          # third-party / gateway profiles (those setting ANTHROPIC_BASE_URL /
+          # ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN).
+          pdir="$UCC_PROFILES/$rawname"
+          if [ -d "$pdir" ] && ! ${pkgs.gnugrep}/bin/grep -qsE 'ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL)' "$pdir/.env" "$pdir/settings.json"; then
             continue
           fi
 
