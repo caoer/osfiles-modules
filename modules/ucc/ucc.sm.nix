@@ -90,10 +90,14 @@ in
 
       # Stay green until the operator pushes the secrets post-activation; the
       # consumer's push-secrets path restarts this unit once they land.
-      unitConfig.ConditionPathExists = [
-        cfg.installerTokenPath
-        cfg.encryptionPasswordPath
-      ];
+      unitConfig = {
+        ConditionPathExists = [
+          cfg.installerTokenPath
+          cfg.encryptionPasswordPath
+        ];
+        StartLimitIntervalSec = lib.mkDefault "10min";
+        StartLimitBurst = lib.mkDefault 5;
+      };
 
       serviceConfig = {
         Type = "oneshot";
@@ -107,6 +111,8 @@ in
           passwordSecretPath = cfg.encryptionPasswordPath;
         };
         RemainAfterExit = true;
+        Restart = lib.mkDefault "on-failure";
+        RestartSec = lib.mkDefault "30s";
       };
     };
   };

@@ -190,9 +190,24 @@ in
     let
       localBin = "${home}/.local/bin";
       uccShare = "${home}/.local/share/ucc/shared";
+      # Boot-time curl defaults for both this wrapper and the downloaded UCC
+      # installer: guard against stalled flows and retry TLS handshake resets
+      # (curl 35, which --retry alone treats as permanent) while network and
+      # proxy paths settle at boot. Exported with ''${CURL_HOME:-...} so a host
+      # override (e.g. hosts/xy-lax/agent.nix) keeps precedence.
+      defaultCurlHome = pkgs.writeTextDir ".curlrc" ''
+        connect-timeout = 20
+        speed-limit = 51200
+        speed-time = 30
+        retry = 4
+        retry-delay = 2
+        retry-all-errors
+      '';
     in
     pkgs.writeShellScript "ucc-update-${name}" ''
       set -euo pipefail
+
+      export CURL_HOME="''${CURL_HOME:-${defaultCurlHome}}"
 
       UCC_TOKEN=$(cat ${tokenSecretPath})
       ENCRYPTION_PASSWORD=$(cat ${passwordSecretPath})
@@ -341,7 +356,7 @@ in
         CURRENT=$(installed_daemon_release "$DAEMON_BIN")
       fi
 
-      RELEASE=$(curl -fsS --max-time 10 -G --data-urlencode "host=$HOST" \
+      RELEASE=$(curl -fsS --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-all-errors -G --data-urlencode "host=$HOST" \
         -H "Authorization: Bearer ${uccUser}:$UCC_TOKEN" "''${PAGES%/}/w/release" 2>/dev/null \
         | ${pkgs.jq}/bin/jq -r '.release | strings' 2>/dev/null || true)
 
@@ -381,7 +396,7 @@ in
       # Download then execute — avoids curl|bash where pipe exit codes get lost.
       TMPSCRIPT=$(mktemp "$TMPDIR/ucc-install.XXXXXX")
       trap 'rm -f "$TMPSCRIPT"' EXIT
-      curl -fsSL "$UCC_INSTALLER_URL" -o "$TMPSCRIPT"
+      curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors "$UCC_INSTALLER_URL" -o "$TMPSCRIPT"
 
       # Guard the /installer fallback too (when /w/release errored or returned
       # null, get-ucc renders the login's ring release with RELEASE_PIN): never
