@@ -161,7 +161,9 @@ EOF
   extract_script "$home" "$dir/token" "$dir/password" "$dir/ucc-update.sh"
 
   local rc=0
-  HOME="$home" TMPDIR="$dir/tmp" MRD_REPO="${MRD_REPO_OVERRIDE:-$dir/no-mrd-repo}" \
+  HOME="$home" TMPDIR="$dir/tmp" \
+    MRD_REPO="${MRD_REPO_OVERRIDE:-$dir/no-mrd-repo}" \
+    STATUSD_REPO="${STATUSD_REPO_OVERRIDE:-$dir/no-statusd-repo}" \
     PATH="$stubbin:$PATH" \
     bash "$dir/ucc-update.sh" >"$dir/stdout.log" 2>"$dir/stderr.log" || rc=$?
   printf '%s\n' "$rc" > "$dir/rc"
@@ -249,5 +251,52 @@ assert_contains "$(cat "$WORK_DIR/t11a_mrd_git_older/installer-ran.log")" "daemo
 MRD_REPO_OVERRIDE="$MRD_GIT" run_case t11b_mrd_git_newer "1.12.451" "$PIN_SHA" "$NEW_SHA" "v1.12.451" "1.12.451"
 assert_contains "$(cat "$WORK_DIR/t11b_mrd_git_newer/installer-ran.log")" "daemon=1.12.451 keep_engine=1" "T11b git-proven newer mrd stays"
 pass "T11: local meridian-rs git ancestry upgrades proven-older mrd and keeps proven-newer mrd"
+
+# T12: Ring release NEWER than disk daemon while desk runs a newer mrd than
+# that release carries -> keep engine unless the release's own engine is newer.
+MRD_GIT2="$WORK_DIR/fake-mrd-git2"
+git init -q "$MRD_GIT2"
+git -C "$MRD_GIT2" config user.email test@example.com
+git -C "$MRD_GIT2" config user.name test
+echo 0 > "$MRD_GIT2/a"; git -C "$MRD_GIT2" add a; git -C "$MRD_GIT2" commit -q -m m0
+M_OLD="$(git -C "$MRD_GIT2" rev-parse HEAD)"
+echo 1 > "$MRD_GIT2/a"; git -C "$MRD_GIT2" add a; git -C "$MRD_GIT2" commit -q -m m1
+M_451="$(git -C "$MRD_GIT2" rev-parse HEAD)"
+echo 2 > "$MRD_GIT2/a"; git -C "$MRD_GIT2" add a; git -C "$MRD_GIT2" commit -q -m m2
+M_MID="$(git -C "$MRD_GIT2" rev-parse HEAD)"
+echo 3 > "$MRD_GIT2/a"; git -C "$MRD_GIT2" add a; git -C "$MRD_GIT2" commit -q -m m3
+M_452="$(git -C "$MRD_GIT2" rev-parse HEAD)"
+echo 4 > "$MRD_GIT2/a"; git -C "$MRD_GIT2" add a; git -C "$MRD_GIT2" commit -q -m m4
+M_454="$(git -C "$MRD_GIT2" rev-parse HEAD)"
+
+STATUSD_GIT="$WORK_DIR/fake-statusd-git"
+git init -q "$STATUSD_GIT"
+git -C "$STATUSD_GIT" config user.email test@example.com
+git -C "$STATUSD_GIT" config user.name test
+printf 'MRD_COMMIT=%s\n' "$M_451" > "$STATUSD_GIT/.mrd-pin"
+git -C "$STATUSD_GIT" add .mrd-pin; git -C "$STATUSD_GIT" commit -q -m v1.12.451; git -C "$STATUSD_GIT" tag v1.12.451
+printf 'MRD_COMMIT=%s\n' "$M_452" > "$STATUSD_GIT/.mrd-pin"
+git -C "$STATUSD_GIT" add .mrd-pin; git -C "$STATUSD_GIT" commit -q -m v1.12.452; git -C "$STATUSD_GIT" tag v1.12.452
+
+# T12a: disk 1.12.451 + mrd M_454 (newer than v1.12.452's M_452) -> keep engine!
+MRD_REPO_OVERRIDE="$MRD_GIT2" STATUSD_REPO_OVERRIDE="$STATUSD_GIT" \
+  run_case t12a_newer_ring_disk_mrd_newer "1.12.451" "$M_451" "$M_454" "v1.12.452" "1.12.452"
+assert_contains "$(cat "$WORK_DIR/t12a_newer_ring_disk_mrd_newer/installer-ran.log")" "daemon=1.12.452 keep_engine=1" "T12a newer ring must keep even-newer disk mrd"
+
+# T12b: disk 1.12.451 + mrd M_MID (between M_451 and M_452) -> release's M_452 is newer -> upgrade!
+MRD_REPO_OVERRIDE="$MRD_GIT2" STATUSD_REPO_OVERRIDE="$STATUSD_GIT" \
+  run_case t12b_newer_ring_release_mrd_newer "1.12.451" "$M_451" "$M_MID" "v1.12.452" "1.12.452"
+assert_contains "$(cat "$WORK_DIR/t12b_newer_ring_release_mrd_newer/installer-ran.log")" "daemon=1.12.452 keep_engine=0" "T12b release mrd newer than disk mrd upgrades"
+
+# T12c: disk 1.12.451 + mrd M_454 (proven newer than M_451), target tag v1.12.453 missing from local statusd -> keep engine!
+MRD_REPO_OVERRIDE="$MRD_GIT2" STATUSD_REPO_OVERRIDE="$STATUSD_GIT" \
+  run_case t12c_newer_ring_unknown_target_pin "1.12.451" "$M_451" "$M_454" "v1.12.453" "1.12.453"
+assert_contains "$(cat "$WORK_DIR/t12c_newer_ring_unknown_target_pin/installer-ran.log")" "daemon=1.12.453 keep_engine=1" "T12c disk mrd proven ahead of daemon pin kept when target pin unverified"
+
+# T12d: disk 1.12.451 + mrd M_OLD (proven older than M_451) -> upgrade!
+MRD_REPO_OVERRIDE="$MRD_GIT2" STATUSD_REPO_OVERRIDE="$STATUSD_GIT" \
+  run_case t12d_newer_ring_disk_mrd_older "1.12.451" "$M_451" "$M_OLD" "v1.12.452" "1.12.452"
+assert_contains "$(cat "$WORK_DIR/t12d_newer_ring_disk_mrd_older/installer-ran.log")" "daemon=1.12.452 keep_engine=0" "T12d disk mrd older than daemon pin upgrades"
+pass "T12: newer ring release keeps newer disk mrd and upgrades when release mrd is newer"
 
 printf '\nALL %d TESTS PASSED\n' "$PASS_COUNT"
