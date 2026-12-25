@@ -218,10 +218,145 @@ in
         HOST=''${HOST,,}
         HOST=''${HOST%%.*}
       fi
+
+      # Installed daemon binary: regular (non-symlink) ccc-statusd first, else
+      # cccd, else ccc-statusd symlink — matching installer-template.sh.
+      installed_daemon_path() {
+        if [ -f "${localBin}/ccc-statusd" ] && [ ! -L "${localBin}/ccc-statusd" ] && [ -x "${localBin}/ccc-statusd" ]; then
+          printf '%s\n' "${localBin}/ccc-statusd"
+          return 0
+        fi
+        if [ -x "${localBin}/cccd" ]; then
+          printf '%s\n' "${localBin}/cccd"
+          return 0
+        fi
+        if [ -x "${localBin}/ccc-statusd" ]; then
+          printf '%s\n' "${localBin}/ccc-statusd"
+          return 0
+        fi
+        return 1
+      }
+
+      # Labelled daemon release field from `ccc-statusd version <ver> ...`,
+      # preserving optional git-describe tail (`-<n>-g<sha>`). Never greps an
+      # arbitrary triple, so `(compatible with Claude Code X.Y.Z)` is never
+      # mistaken for the daemon version on an unstamped dev build.
+      version_field_of() {
+        local line="$1" field
+        case "$line" in
+          "ccc-statusd version "*) ;;
+          *) return 0 ;;
+        esac
+        field=''${line#ccc-statusd version }
+        field=''${field%% *}
+        printf '%s\n' "$field" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+' || return 0
+        printf '%s' "$field"
+      }
+
+      installed_daemon_release() {
+        local bin="$1" out door f
+        for door in version --version; do
+          out=$("$bin" "$door" 2>/dev/null | head -1 || true)
+          f=$(version_field_of "$out")
+          if [ -n "$f" ]; then
+            printf '%s' "$f"
+            return 0
+          fi
+        done
+        return 0
+      }
+
+      # "v1.12.451" -> "1 12 451 0"; "1.12.451-3-gabcdef0+dirty" -> "1 12 451 3".
+      version_fields() {
+        local v="''${1#v}"
+        v="''${v%%+*}"
+        local base="''${v%%-*}"
+        local dist=0
+        if [ "$base" != "$v" ]; then
+          local tail="''${v#*-}"
+          case "$tail" in
+            *-g?*) dist="''${tail%%-g*}" ;;
+            *) return 1 ;;
+          esac
+        fi
+        [ -n "$dist" ] || return 1
+        case "$dist" in *[!0-9]*) return 1 ;; esac
+        local IFS=.
+        # shellcheck disable=SC2086
+        set -- $base
+        [ "$#" -eq 3 ] || return 1
+        [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+        case "$1$2$3" in *[!0-9]*) return 1 ;; esac
+        printf '%s %s %s %s\n' "$1" "$2" "$3" "$dist"
+      }
+
+      # Exit 0 when $1 is strictly older than $2. Unorderable returns 1.
+      release_is_older() {
+        local a b a1 a2 a3 a4 b1 b2 b3 b4 pair
+        a=$(version_fields "$1") || return 1
+        b=$(version_fields "$2") || return 1
+        # shellcheck disable=SC2086
+        set -- $a; a1=$1 a2=$2 a3=$3 a4=$4
+        # shellcheck disable=SC2086
+        set -- $b; b1=$1 b2=$2 b3=$3 b4=$4
+        for pair in "$a1 $b1" "$a2 $b2" "$a3 $b3" "$a4 $b4"; do
+          # shellcheck disable=SC2086
+          set -- $pair
+          [ "$1" -lt "$2" ] && return 0
+          [ "$1" -gt "$2" ] && return 1
+        done
+        return 1
+      }
+
+      release_is_equal() {
+        local a b
+        a=$(version_fields "$1") || return 1
+        b=$(version_fields "$2") || return 1
+        [ "$a" = "$b" ]
+      }
+
+      script_daemon_version() {
+        sed -nE 's/^DAEMON_VERSION="(\$\{CCC_INSTALL_DAEMON_VERSION:-)?v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9]+-g[0-9a-f]+)?)\}?"$/\2/p' "$1" | head -1
+      }
+
+      disk_mrd_sha() {
+        [ -x "${localBin}/mrd" ] || return 0
+        "${localBin}/mrd" --version 2>/dev/null | sed -nE 's/.*\(git ([0-9a-f]+)\).*/\1/p' | head -1 || true
+      }
+
+      verify_install() {
+        if ! installed_daemon_path >/dev/null 2>&1; then
+          echo "ucc: FATAL: ccc-statusd not found after install" >&2
+          exit 1
+        fi
+        if ! "${uccShare}/node/bin/node" --version >/dev/null 2>&1; then
+          echo "ucc: FATAL: node binary at ${uccShare}/node/bin/node cannot execute (dynamic linking?)" >&2
+          exit 1
+        fi
+      }
+
+      DAEMON_BIN=$(installed_daemon_path || true)
+      CURRENT=""
+      if [ -n "$DAEMON_BIN" ]; then
+        CURRENT=$(installed_daemon_release "$DAEMON_BIN")
+      fi
+
       RELEASE=$(curl -fsS --max-time 10 -G --data-urlencode "host=$HOST" \
         -H "Authorization: Bearer ${uccUser}:$UCC_TOKEN" "''${PAGES%/}/w/release" 2>/dev/null \
         | ${pkgs.jq}/bin/jq -r '.release | strings' 2>/dev/null || true)
+
+      # Boot never rolls back to a release older than the ccc-statusd on disk:
+      # /pin/<release>/installer carries RELEASE_PIN so deliberate wire/manual
+      # rollbacks work, and renders that older release's frozen template. A
+      # desk ahead of its ring keeps its daemon and mrd untouched at boot.
+      RING_VER=""
       if [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        RING_VER="''${RELEASE#v}"
+        if [ -n "$CURRENT" ] && release_is_older "$RING_VER" "$CURRENT"; then
+          echo "ucc: keeping installed v$CURRENT (ahead of ring release $RELEASE of $HOST); skipping boot install"
+          verify_install
+          exit 0
+        fi
         UCC_INSTALLER_URL="${installerOrigin}/pin/$RELEASE/installer?user=${uccUser}&token=$UCC_TOKEN"
         TARGET="$RELEASE (the ring release of $HOST)"
       else
@@ -229,10 +364,6 @@ in
         TARGET="latest"
       fi
 
-      CURRENT=""
-      if [ -x "${localBin}/ccc-statusd" ]; then
-        CURRENT=$("${localBin}/ccc-statusd" version 2>/dev/null | grep -oP '\d+\.\d+\.\d+' | head -1 || true)
-      fi
       echo "ucc: installing $TARGET (currently ''${CURRENT:-none})"
 
       export ENCRYPTION_PASSWORD
@@ -251,20 +382,46 @@ in
       TMPSCRIPT=$(mktemp "$TMPDIR/ucc-install.XXXXXX")
       trap 'rm -f "$TMPSCRIPT"' EXIT
       curl -fsSL "$UCC_INSTALLER_URL" -o "$TMPSCRIPT"
+
+      # Guard the /installer fallback too (when /w/release errored or returned
+      # null, get-ucc renders the login's ring release with RELEASE_PIN): never
+      # execute a downloaded installer older than the daemon on disk at boot.
+      SCRIPT_VER=$(script_daemon_version "$TMPSCRIPT" || true)
+      if [ -n "$CURRENT" ] && [ -n "$SCRIPT_VER" ] && release_is_older "$SCRIPT_VER" "$CURRENT"; then
+        echo "ucc: keeping installed v$CURRENT (ahead of installer release v$SCRIPT_VER from $TARGET); skipping boot install"
+        verify_install
+        exit 0
+      fi
+
+      # A desk can run its ring release's daemon with a newer mrd on disk. On an
+      # equal-release boot install, keep mrd when disk mrd differs from this
+      # daemon's embedded .mrd-pin (and no deferred .mrd.new swap is waiting),
+      # unless a local meridian-rs checkout proves disk mrd is strictly older.
+      TARGET_VER="''${RING_VER:-$SCRIPT_VER}"
+      if [ -n "$CURRENT" ] && [ -n "$TARGET_VER" ] && release_is_equal "$TARGET_VER" "$CURRENT" && [ ! -e "${localBin}/.mrd.new" ]; then
+        DAEMON_ENGINE_PIN=$("$DAEMON_BIN" version --json 2>/dev/null | ${pkgs.jq}/bin/jq -r '.engine_version | strings' 2>/dev/null || true)
+        DISK_MRD=$(disk_mrd_sha)
+        if [ -n "$DAEMON_ENGINE_PIN" ] && [ -n "$DISK_MRD" ] && [ "$DISK_MRD" != "$DAEMON_ENGINE_PIN" ]; then
+          MRD_PROVEN_OLDER=0
+          MRD_REPO_DIR="''${MRD_REPO:-/Users/Shared/repos/meridian-rs}"
+          if [ -d "$MRD_REPO_DIR/.git" ] \
+            && git -C "$MRD_REPO_DIR" cat-file -e "$DISK_MRD^{commit}" 2>/dev/null \
+            && git -C "$MRD_REPO_DIR" cat-file -e "$DAEMON_ENGINE_PIN^{commit}" 2>/dev/null \
+            && git -C "$MRD_REPO_DIR" merge-base --is-ancestor "$DISK_MRD" "$DAEMON_ENGINE_PIN" 2>/dev/null; then
+            MRD_PROVEN_OLDER=1
+          fi
+          if [ "$MRD_PROVEN_OLDER" -eq 0 ]; then
+            echo "ucc: keeping installed mrd ($DISK_MRD; daemon v$CURRENT pins $DAEMON_ENGINE_PIN)"
+            export CCC_INSTALL_KEEP_ENGINE=1
+          fi
+        fi
+      fi
+
       bash "$TMPSCRIPT"
 
-      if [ ! -x "${localBin}/ccc-statusd" ]; then
-        echo "ucc: FATAL: ccc-statusd not found after install" >&2
-        exit 1
-      fi
-      INSTALLED=$("${localBin}/ccc-statusd" version 2>/dev/null | grep -oP '\d+\.\d+\.\d+' | head -1 || true)
-
-      # Verify node runs (catches nix-ld / dynamic linking failures).
-      if ! "${uccShare}/node/bin/node" --version >/dev/null 2>&1; then
-        echo "ucc: FATAL: node binary at ${uccShare}/node/bin/node cannot execute (dynamic linking?)" >&2
-        exit 1
-      fi
-
+      verify_install
+      DAEMON_BIN=$(installed_daemon_path)
+      INSTALLED=$(installed_daemon_release "$DAEMON_BIN")
       echo "ucc: v''${INSTALLED:-unknown} installed successfully"
     '';
 
