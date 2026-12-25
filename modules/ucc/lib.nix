@@ -362,6 +362,11 @@ in
       PROVIDERS='{}'
       # provider id → the model ids its launcher accepts, pinned profiles only
       SERVED='{}'
+      # A profile gets its .env on its first launch; until then its env is only
+      # in the installer config, which that first launch writes the .env from.
+      UNLAUNCHED=$(${pkgs.jq}/bin/jq -c '[.profiles[]? | select((.env.ANTHROPIC_MODEL // "") != "")
+        | { (.name): "\(.env.ANTHROPIC_MODEL),\(.env.UCC_SERVES_MODELS // "")" }] | add // {}' \
+        "''${UCC_BIN%/bin}/.installer-config.json" 2>/dev/null) || UNLAUNCHED='{}'
 
       # Default claude provider
       PROVIDERS=$(echo "$PROVIDERS" | ${pkgs.jq}/bin/jq --arg cmd "$UCC_BIN/${launcher}" \
@@ -420,13 +425,15 @@ in
           # case-sensitively, so the ids are offered as the profile spells them.
           # Read by sourcing .env, as the wrapper does. No ANTHROPIC_MODEL = no
           # pin: the profile keeps its catalog.
-          served=$(
+          if [ ! -e "$pdir/.env" ]; then
+            served=$(echo "$UNLAUNCHED" | ${pkgs.jq}/bin/jq -r --arg n "$rawname" '.[$n] // ""')
+          else served=$(
             set +eu
             unset ANTHROPIC_MODEL UCC_SERVES_MODELS
-            [ -r "$pdir/.env" ] && . "$pdir/.env" >/dev/null 2>&1
+            . "$pdir/.env" >/dev/null 2>&1
             [ -n "''${ANTHROPIC_MODEL:-}" ] && printf '%s,%s' "$ANTHROPIC_MODEL" "''${UCC_SERVES_MODELS:-}"
             exit 0
-          )
+          ); fi
           if [ -n "$served" ]; then
             SERVED=$(echo "$SERVED" | ${pkgs.jq}/bin/jq --arg n "$wname" --arg ids "$served" '
               . + { ($n): ($ids | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))

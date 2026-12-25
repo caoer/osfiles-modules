@@ -41,6 +41,7 @@
 let
   cfg = config.osf.paseo;
   paseoUsers = lib.filterAttrs (_: ucfg: ucfg.enable) cfg.users;
+  dynamicUsers = lib.filterAttrs (_: ucfg: ucfg.paseoConfig != null) paseoUsers;
   paseoPkg = cfg.paseoPackage;
 
   # Shared render — same builder the Foreign system-manager module uses.
@@ -203,6 +204,23 @@ in
       }
     ) paseoUsers
     // lib.mapAttrs' (
+      name: _:
+      # The same regen + reload, started by the path unit below. Its own unit,
+      # because paseo-config-${name} stays active and a start of it does nothing.
+      # The wait lets the installer write the profiles' .env files, which follow
+      # the watched file.
+      lib.nameValuePair "paseo-config-refresh-${name}" {
+        description = "Regenerate the paseo config.json for ${name} after a ucc profile change";
+        environment.PASEO_HOME = config.systemd.services."paseo-config-${name}".environment.PASEO_HOME;
+        serviceConfig = {
+          Type = "oneshot";
+          User = name;
+          ExecStartPre = "${pkgs.coreutils}/bin/sleep 10";
+          inherit (config.systemd.services."paseo-config-${name}".serviceConfig) ExecStart;
+        };
+      }
+    ) dynamicUsers
+    // lib.mapAttrs' (
       name: ucfg:
       let
         inherit (config.users.users.${name}) home;
@@ -302,6 +320,18 @@ in
         };
       }
     ) paseoUsers;
+
+    # A profile's model list is its pin (agentLib.mkPaseoConfigGenScript), and
+    # the installer moves pins between switches: each write of its config
+    # regenerates config.json, or the daemon offers a model the launcher refuses.
+    systemd.paths = lib.mapAttrs' (
+      name: _:
+      lib.nameValuePair "paseo-config-refresh-${name}" {
+        description = "Watch the ucc installer config of ${name} for profile changes";
+        wantedBy = [ "multi-user.target" ];
+        pathConfig.PathChanged = "${config.users.users.${name}.home}/.local/share/ucc/.installer-config.json";
+      }
+    ) dynamicUsers;
 
     home-manager.users = lib.mapAttrs (_name: _ucfg: {
       # paseo CLI on the user's PATH (talks to the daemon).
