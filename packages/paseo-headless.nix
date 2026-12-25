@@ -49,14 +49,14 @@ let
     {
       x86_64-linux = {
         asset = "x64.tar.gz";
-        hash = "sha256-kfTp0DGu+t/tqDyvSv9C6Vj9txASAgZ/Z4LfbyNHZGI=";
+        hash = "sha256-856xsxn+O3+A0nxguVlWPHSrDHeNP3f+8rAZolJORXA=";
         resources = "resources";
         prebuild = "linux-x64";
         note = "Linux x64 only";
       };
       aarch64-darwin = {
         asset = "arm64.zip";
-        hash = "sha256-EuxtSOQqhhA9++q7CpoJXjwG+vE2UAVee+FfJFWv8Dw=";
+        hash = "sha256-eu6kMU16F1QH/GVznJ7knAV8vm3E+KUl+WkPxcKczOQ=";
         resources = "Contents/Resources";
         prebuild = "darwin-arm64";
         note = "macOS arm64 only";
@@ -67,7 +67,7 @@ let
 in
 stdenv.mkDerivation rec {
   pname = "paseo";
-  version = "0.11.4";
+  version = "0.22.4";
 
   src = fetchurl {
     url = "https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-${version}-${release.asset}";
