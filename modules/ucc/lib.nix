@@ -393,26 +393,48 @@ in
         exit 0
       fi
 
-      # A desk can run its ring release's daemon with a newer mrd on disk. On an
-      # equal-release boot install, keep mrd when disk mrd differs from this
-      # daemon's embedded .mrd-pin (and no deferred .mrd.new swap is waiting),
-      # unless a local meridian-rs checkout proves disk mrd is strictly older.
+      # Protect a newer mrd on disk across both equal-release and newer-release
+      # boot installs when no deferred .mrd.new swap is waiting:
+      # - Equal release (CURRENT == TARGET_VER): target's mrd pin IS the
+      #   installed daemon's .engine_version. Keep disk mrd whenever it differs,
+      #   unless local meridian-rs git ancestry proves disk mrd is strictly older.
+      # - Newer release (CURRENT < TARGET_VER) with an out-of-band disk mrd
+      #   (DISK_MRD != DAEMON_ENGINE_PIN): keep disk mrd when local meridian-rs
+      #   proves disk mrd is ahead of DAEMON_ENGINE_PIN and does NOT prove the
+      #   target release's .mrd-pin (from local ccc-statusd tag v<TARGET_VER>)
+      #   is equal to or newer than disk mrd.
       TARGET_VER="''${RING_VER:-$SCRIPT_VER}"
-      if [ -n "$CURRENT" ] && [ -n "$TARGET_VER" ] && release_is_equal "$TARGET_VER" "$CURRENT" && [ ! -e "${localBin}/.mrd.new" ]; then
+      if [ -n "$CURRENT" ] && [ -n "$TARGET_VER" ] && [ ! -e "${localBin}/.mrd.new" ]; then
         DAEMON_ENGINE_PIN=$("$DAEMON_BIN" version --json 2>/dev/null | ${pkgs.jq}/bin/jq -r '.engine_version | strings' 2>/dev/null || true)
         DISK_MRD=$(disk_mrd_sha)
         if [ -n "$DAEMON_ENGINE_PIN" ] && [ -n "$DISK_MRD" ] && [ "$DISK_MRD" != "$DAEMON_ENGINE_PIN" ]; then
-          MRD_PROVEN_OLDER=0
           MRD_REPO_DIR="''${MRD_REPO:-/Users/Shared/repos/meridian-rs}"
-          if [ -d "$MRD_REPO_DIR/.git" ] \
-            && git -C "$MRD_REPO_DIR" cat-file -e "$DISK_MRD^{commit}" 2>/dev/null \
-            && git -C "$MRD_REPO_DIR" cat-file -e "$DAEMON_ENGINE_PIN^{commit}" 2>/dev/null \
-            && git -C "$MRD_REPO_DIR" merge-base --is-ancestor "$DISK_MRD" "$DAEMON_ENGINE_PIN" 2>/dev/null; then
-            MRD_PROVEN_OLDER=1
-          fi
-          if [ "$MRD_PROVEN_OLDER" -eq 0 ]; then
-            echo "ucc: keeping installed mrd ($DISK_MRD; daemon v$CURRENT pins $DAEMON_ENGINE_PIN)"
-            export CCC_INSTALL_KEEP_ENGINE=1
+          STATUSD_REPO_DIR="''${STATUSD_REPO:-/Users/Shared/repos/ccc-statusd}"
+          mrd_is_ancestor() {
+            [ -d "$MRD_REPO_DIR/.git" ] \
+              && git -C "$MRD_REPO_DIR" cat-file -e "$1^{commit}" 2>/dev/null \
+              && git -C "$MRD_REPO_DIR" cat-file -e "$2^{commit}" 2>/dev/null \
+              && git -C "$MRD_REPO_DIR" merge-base --is-ancestor "$1" "$2" 2>/dev/null
+          }
+          if release_is_equal "$TARGET_VER" "$CURRENT"; then
+            if ! mrd_is_ancestor "$DISK_MRD" "$DAEMON_ENGINE_PIN"; then
+              echo "ucc: keeping installed mrd ($DISK_MRD; daemon v$CURRENT pins $DAEMON_ENGINE_PIN)"
+              export CCC_INSTALL_KEEP_ENGINE=1
+            fi
+          elif release_is_older "$CURRENT" "$TARGET_VER"; then
+            if mrd_is_ancestor "$DAEMON_ENGINE_PIN" "$DISK_MRD"; then
+              TARGET_MRD_PIN=""
+              if [ -d "$STATUSD_REPO_DIR/.git" ]; then
+                TARGET_MRD_PIN=$(git -C "$STATUSD_REPO_DIR" show "v$TARGET_VER:.mrd-pin" 2>/dev/null \
+                  | sed -nE 's/^MRD_COMMIT=([0-9a-f]+).*/\1/p' | head -1 || true)
+              fi
+              if [ -n "$TARGET_MRD_PIN" ] && { [ "$DISK_MRD" = "$TARGET_MRD_PIN" ] || mrd_is_ancestor "$DISK_MRD" "$TARGET_MRD_PIN"; }; then
+                :
+              else
+                echo "ucc: keeping installed mrd ($DISK_MRD; ahead of daemon pin $DAEMON_ENGINE_PIN, target v$TARGET_VER pin ''${TARGET_MRD_PIN:-unknown})"
+                export CCC_INSTALL_KEEP_ENGINE=1
+              fi
+            fi
           fi
         fi
       fi
