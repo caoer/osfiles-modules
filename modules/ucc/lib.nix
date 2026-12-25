@@ -14,6 +14,11 @@ let
   # Anthropic-compatible APIs. Presets carry the model list + display metadata;
   # credentials and API endpoints live in the ucc-* wrapper (managed by the
   # UCC installer, not by Nix).
+  #
+  # A pinned profile (ANTHROPIC_MODEL in its .env) is offered its pin, not its
+  # catalog: the launcher refuses every other id. mkPaseoConfigGenScript reads
+  # the pin on the host, so a new model needs no entry here; for such a profile
+  # a catalog gives only disallowedTools and the label of an id it lists.
   modelPresets = {
     # No isDefault, for the reason the zenmux catalog below spells out: one
     # catalog serves every glm-* provider (glm-zai, glm-flash-zai, glm-cos,
@@ -355,6 +360,8 @@ in
 
       # --- Build providers from discovered ucc-* wrappers ---
       PROVIDERS='{}'
+      # provider id → the model ids its launcher accepts, pinned profiles only
+      SERVED='{}'
 
       # Default claude provider
       PROVIDERS=$(echo "$PROVIDERS" | ${pkgs.jq}/bin/jq --arg cmd "$UCC_BIN/${launcher}" \
@@ -407,6 +414,24 @@ in
           PROVIDERS=$(echo "$PROVIDERS" | ${pkgs.jq}/bin/jq \
             --arg n "$wname" --arg guard "${loginGuard}" --arg cmd "$wrapper" \
             '. + { ($n): { "extends": "claude", "label": $n, "command": [$guard, $cmd] } }')
+
+          # What the launcher accepts as --model (ucc config/launch.mjs § Pin):
+          # ANTHROPIC_MODEL and the comma-separated UCC_SERVES_MODELS, compared
+          # case-sensitively, so the ids are offered as the profile spells them.
+          # Read by sourcing .env, as the wrapper does. No ANTHROPIC_MODEL = no
+          # pin: the profile keeps its catalog.
+          served=$(
+            set +eu
+            unset ANTHROPIC_MODEL UCC_SERVES_MODELS
+            [ -r "$pdir/.env" ] && . "$pdir/.env" >/dev/null 2>&1
+            [ -n "''${ANTHROPIC_MODEL:-}" ] && printf '%s,%s' "$ANTHROPIC_MODEL" "''${UCC_SERVES_MODELS:-}"
+            exit 0
+          )
+          if [ -n "$served" ]; then
+            SERVED=$(echo "$SERVED" | ${pkgs.jq}/bin/jq --arg n "$wname" --arg ids "$served" '
+              . + { ($n): ($ids | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
+                | reduce .[] as $id ([]; if index([$id]) then . else . + [$id] end)) }')
+          fi
         done
       fi
 
@@ -446,6 +471,14 @@ in
             else . end
           )')
       fi
+
+      # A pinned profile offers exactly what its launcher accepts, the pin first
+      # and default (paseo starts the default, else the first entry).
+      PROVIDERS=$(echo "$PROVIDERS" | ${pkgs.jq}/bin/jq --argjson served "$SERVED" --argjson catalogs "$AUTO_PRESETS" '
+        ([$catalogs[].models[] | { (.id): .label }] | add) as $labels
+        | reduce ($served | to_entries[]) as $e (.;
+          .[$e.key].models = [$e.value | to_entries[]
+            | { id: .value, label: ($labels[.value] // .value) } + (if .key == 0 then { isDefault: true } else {} end)])')
 
       # Apply per-provider overrides (deep merge)
       OVERRIDES='${overridesJson}'
