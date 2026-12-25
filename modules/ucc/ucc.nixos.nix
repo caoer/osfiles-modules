@@ -310,12 +310,21 @@ let
       path = installerPackages;
       environment = nixLdEnvironment;
       enable = ucfg.bootFetch;
+      unitConfig = lib.optionalAttrs ucfg.bootFetch {
+        StartLimitIntervalSec = lib.mkDefault "10min";
+        StartLimitBurst = lib.mkDefault 5;
+      };
       serviceConfig = {
         Type = "oneshot";
         User = name;
         RemainAfterExit = true;
       }
       // lib.optionalAttrs ucfg.bootFetch {
+        # Retry transient boot network/TLS failures if curl's own retries
+        # exhaust before the network or proxy settles; bounded by
+        # StartLimitBurst so a permanently broken config stops trying.
+        Restart = lib.mkDefault "on-failure";
+        RestartSec = lib.mkDefault "30s";
         # Opted-in accounts run the installer itself under the lingering user
         # manager. Every process it starts then inherits a user cgroup instead
         # of ucc-update-<user>.service, so stopping or restarting this system
@@ -420,7 +429,17 @@ let
       ];
     in
     {
-      Unit.Description = "UCC installer for ${name} (user cgroup)";
+      Unit = {
+        Description = "UCC installer for ${name} (user cgroup)";
+        # The installer runs at boot via ucc-update-<user> (restartIfChanged =
+        # false). Without keep-old, sd-switch during a home-manager switch stops
+        # an in-flight boot run when the unit changes (canceling the system
+        # unit's `systemctl --user start --wait` job while KillMode=process
+        # leaves the installer's children running) and starts a second
+        # concurrent copy on top of it. sd-switch reads X-SwitchMethod from the
+        # new unit, so the switch landing this is already covered.
+        X-SwitchMethod = "keep-old";
+      };
       Service = {
         Type = "oneshot";
         ExecStart = mkInstallerScript name ucfg;

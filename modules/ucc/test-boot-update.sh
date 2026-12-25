@@ -39,13 +39,22 @@ assert_contains() {
 }
 
 if command -v nix-instantiate >/dev/null 2>&1; then
-  nix-instantiate --parse "$LIB_NIX" >/dev/null || fail "nix-instantiate --parse lib.nix failed"
-  pass "nix-instantiate --parse lib.nix clean"
+  for f in "$LIB_NIX" "$SCRIPT_DIR/ucc.nixos.nix" "$SCRIPT_DIR/ucc.sm.nix"; do
+    nix-instantiate --parse "$f" >/dev/null || fail "nix-instantiate --parse $(basename "$f") failed"
+  done
+  pass "nix-instantiate --parse lib.nix, ucc.nixos.nix, ucc.sm.nix clean"
 fi
 
 # Extract the real mkInstallerScript body from modules/ucc/lib.nix.
 extract_script() {
-  local home="$1" tok="$2" pw="$3" out="$4"
+  local home="$1" tok="$2" pw="$3" out="$4" curlhome="${5:-$WORK_DIR/default-curl-home}"
+  mkdir -p "$curlhome"
+  # Extract defaultCurlHome .curlrc content if defined in lib.nix.
+  awk '
+    /defaultCurlHome = pkgs\.writeTextDir "\.curlrc" \x27\x27/ { f=1; next }
+    f && /^      \x27\x27;$/ { exit }
+    f { sub(/^        /, ""); print }
+  ' "$LIB_NIX" > "$curlhome/.curlrc"
   awk '
     /pkgs\.writeShellScript "ucc-update-\$\{name\}" \x27\x27/ { f=1; next }
     f && /^    \x27\x27;$/ { exit }
@@ -60,6 +69,7 @@ extract_script() {
         -e "s|\${uccUser}|zitao|g" \
         -e "s|\${installerOrigin}|https://get-ucc.sui.pics|g" \
         -e "s|\${installerBaseUrl}|https://get-ucc.sui.pics/installer|g" \
+        -e "s|\${defaultCurlHome}|$curlhome|g" \
         -e "s|\${pkgs\.jq}/bin/jq|$(command -v jq)|g" \
         -e "s|''\\\${|\${|g" \
   > "$out"
@@ -298,5 +308,112 @@ MRD_REPO_OVERRIDE="$MRD_GIT2" STATUSD_REPO_OVERRIDE="$STATUSD_GIT" \
   run_case t12d_newer_ring_disk_mrd_older "1.12.451" "$M_451" "$M_OLD" "v1.12.452" "1.12.452"
 assert_contains "$(cat "$WORK_DIR/t12d_newer_ring_disk_mrd_older/installer-ran.log")" "daemon=1.12.452 keep_engine=0" "T12d disk mrd older than daemon pin upgrades"
 pass "T12: newer ring release keeps newer disk mrd and upgrades when release mrd is newer"
+
+# T13: Boot curl retry (curl exit 35 TLS reset + CURL_HOME for downloaded installer).
+# Verifies both:
+#   (a) mkInstallerScript exports CURL_HOME (with retry-all-errors + timeouts)
+#       and passes --retry / --retry-delay / --retry-all-errors on its own
+#       /w/release and installer-fetch curls;
+#   (b) real curl with those exact retry flags recovers from a real curl exit 35
+#       (TCP RST during TLS handshake) on attempt 1 and succeeds on attempt 2.
+T13_DIR="$WORK_DIR/t13_curl_retry"
+mkdir -p "$T13_DIR"
+extract_script "$T13_DIR/home" "$T13_DIR/tok" "$T13_DIR/pw" "$T13_DIR/ucc-update.sh" "$T13_DIR/curlhome"
+assert_contains "$(cat "$T13_DIR/curlhome/.curlrc")" "retry-all-errors" "T13a defaultCurlHome .curlrc must set retry-all-errors"
+assert_contains "$(cat "$T13_DIR/curlhome/.curlrc")" "connect-timeout" "T13a defaultCurlHome .curlrc must set connect-timeout"
+assert_contains "$(cat "$T13_DIR/ucc-update.sh")" "export CURL_HOME=" "T13a mkInstallerScript must export CURL_HOME"
+
+# Assert stubbed curl saw --retry and --retry-all-errors on both /w/release and installer fetch.
+assert_contains "$(grep '/w/release' "$WORK_DIR/t4_behind/curl.log")" "--retry-all-errors" "T13a /w/release curl must pass --retry-all-errors"
+assert_contains "$(grep '/pin/v1.12.452/installer' "$WORK_DIR/t4_behind/curl.log")" "--retry-all-errors" "T13a installer fetch curl must pass --retry-all-errors"
+assert_contains "$(grep '/pin/v1.12.452/installer' "$WORK_DIR/t4_behind/curl.log")" "--retry " "T13a installer fetch curl must pass --retry"
+
+if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$T13_DIR/key.pem" -out "$T13_DIR/cert.pem" \
+    -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+  python3 - "$T13_DIR/cert.pem" "$T13_DIR/key.pem" "$T13_DIR/port" "$T13_DIR/hits" <<'PY' &
+import os, socket, ssl, struct, sys
+
+cert, key, port_file, hits_file = sys.argv[1:5]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(8)
+srv.settimeout(15)
+with open(port_file + ".tmp", "w") as f:
+    f.write(str(srv.getsockname()[1]))
+os.replace(port_file + ".tmp", port_file)
+
+# Connection 1: control (no retry) -> RST during TLS handshake -> real curl exit 35.
+# Connection 2: retry attempt 1 -> RST during TLS handshake -> curl exit 35.
+# Connection 3: retry attempt 2 -> valid TLS + HTTP 200.
+hits = 0
+try:
+    for i in range(3):
+        conn, _ = srv.accept()
+        hits += 1
+        if i < 2:
+            conn.settimeout(2)
+            try:
+                conn.recv(64)
+            except OSError:
+                pass
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+        else:
+            with ctx.wrap_socket(conn, server_side=True) as tls:
+                tls.settimeout(2)
+                tls.recv(4096)
+                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOK\n")
+finally:
+    with open(hits_file, "w") as f:
+        f.write(str(hits))
+    srv.close()
+PY
+  SRV_PID=$!
+  for _ in $(seq 50); do [ -f "$T13_DIR/port" ] && break; sleep 0.05; done
+  PORT="$(cat "$T13_DIR/port")"
+
+  # Control: bare curl -fsSL without CURL_HOME/retry fails with exact exit 35.
+  CTRL_RC=0
+  CURL_HOME="$T13_DIR/empty" curl -fsSL --cacert "$T13_DIR/cert.pem" "https://127.0.0.1:$PORT/" >/dev/null 2>"$T13_DIR/ctrl.err" || CTRL_RC=$?
+  assert_eq "$CTRL_RC" "35" "T13b control bare curl must fail with exit 35 on TLS handshake reset"
+
+  # With defaultCurlHome (.curlrc), real curl recovers from curl 35 on attempt 1 and gets 200 on attempt 2.
+  BODY=$(CURL_HOME="$T13_DIR/curlhome" curl -fsSL --retry-delay 1 --cacert "$T13_DIR/cert.pem" "https://127.0.0.1:$PORT/" 2>"$T13_DIR/retry.err")
+  wait "$SRV_PID"
+  assert_eq "$BODY" "OK" "T13b real curl with defaultCurlHome recovers from TLS reset (exit 35)"
+  assert_eq "$(cat "$T13_DIR/hits")" "3" "T13b server saw 1 control reset + 1 retried reset + 1 recovered TLS 200"
+fi
+pass "T13: boot curl retry flags + CURL_HOME recover from real curl exit 35 (TLS handshake reset)"
+
+# T14: Systemd unit guards in ucc.nixos.nix and ucc.sm.nix:
+#   - installerUserUnit sets X-SwitchMethod = "keep-old" so home-manager
+#     sd-switch never cancels an in-flight boot ucc-update.service or spawns a
+#     concurrent second copy; and does NOT set Restart= (system unit owns retry).
+#   - system ucc-update-<user> (ucc.nixos.nix) and Foreign ucc-update (ucc.sm.nix)
+#     set Restart = lib.mkDefault "on-failure", RestartSec, StartLimitBurst, and
+#     StartLimitIntervalSec.
+USER_UNIT_BLOCK=$(awk '/^  installerUserUnit =/,/^  # The daemon'\''s home:/' "$SCRIPT_DIR/ucc.nixos.nix")
+assert_contains "$USER_UNIT_BLOCK" 'X-SwitchMethod = "keep-old";' "T14a installerUserUnit must set X-SwitchMethod = keep-old"
+case "$USER_UNIT_BLOCK" in
+  *Restart\ =*) fail "T14a installerUserUnit must NOT set Restart= (would race with system ucc-update-<user>)" ;;
+esac
+
+SYS_UNIT_BLOCK=$(awk '/^  installerUnits =/,/^  # Opted-in accounts only/' "$SCRIPT_DIR/ucc.nixos.nix")
+assert_contains "$SYS_UNIT_BLOCK" 'Restart = lib.mkDefault "on-failure";' "T14b ucc.nixos.nix system unit must set Restart = lib.mkDefault on-failure"
+assert_contains "$SYS_UNIT_BLOCK" 'RestartSec = lib.mkDefault ' "T14b ucc.nixos.nix system unit must set RestartSec = lib.mkDefault ..."
+assert_contains "$SYS_UNIT_BLOCK" 'StartLimitBurst = lib.mkDefault ' "T14b ucc.nixos.nix system unit must set StartLimitBurst = lib.mkDefault ..."
+assert_contains "$SYS_UNIT_BLOCK" 'StartLimitIntervalSec = lib.mkDefault ' "T14b ucc.nixos.nix system unit must set StartLimitIntervalSec = lib.mkDefault ..."
+
+SM_UNIT_SRC=$(cat "$SCRIPT_DIR/ucc.sm.nix")
+assert_contains "$SM_UNIT_SRC" 'Restart = lib.mkDefault "on-failure";' "T14c ucc.sm.nix must set Restart = lib.mkDefault on-failure"
+assert_contains "$SM_UNIT_SRC" 'RestartSec = lib.mkDefault ' "T14c ucc.sm.nix must set RestartSec = lib.mkDefault ..."
+assert_contains "$SM_UNIT_SRC" 'StartLimitBurst = lib.mkDefault ' "T14c ucc.sm.nix must set StartLimitBurst = lib.mkDefault ..."
+assert_contains "$SM_UNIT_SRC" 'StartLimitIntervalSec = lib.mkDefault ' "T14c ucc.sm.nix must set StartLimitIntervalSec = lib.mkDefault ..."
+pass "T14: ucc.nixos.nix (keep-old on user unit + mkDefault retry on system unit) and ucc.sm.nix unit guards present"
 
 printf '\nALL %d TESTS PASSED\n' "$PASS_COUNT"
