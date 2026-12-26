@@ -147,10 +147,10 @@ in
       description = "Additional proxy systemd unit names shipped into `conn` alongside proxyUnit.";
     };
 
-    proxyComm = lib.mkOption {
+    proxyMessageRegex = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional kernel-trusted journald _COMM filter on proxy units (e.g. \"sing-box\" when a supervisor unit like cfip.service spawns sing-box as a child process).";
+      description = "Optional VRL regex matched against ANSI-stripped .message on proxy units (e.g. to select child sing-box lines inside cfip.service where inherited journald stream sockets stamp parent _COMM=cfip).";
     };
 
     proxyJournalNamespace = lib.mkOption {
@@ -360,6 +360,10 @@ in
       {
         assertion = !cfg.enableProxy || built.hasProxy;
         message = "osf.obs.shipper.enableProxy is true but neither proxyUnit nor extraProxyUnits is set.";
+      }
+      {
+        assertion = cfg.proxyMessageRegex == null || !(lib.hasInfix "'" cfg.proxyMessageRegex);
+        message = "osf.obs.shipper.proxyMessageRegex must not contain single quotes (embedded in VRL r'...' literal).";
       }
     ];
 

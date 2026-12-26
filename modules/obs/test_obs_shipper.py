@@ -197,3 +197,208 @@ encoding.codec = "json"
     assert by_out["direct-a"]["dst_name"] == "alpha.example"
     assert by_out["cfip-out"]["dst_name"] == "beta.example"
     assert by_out["direct-a"]["event_id"] != by_out["cfip-out"]["event_id"]
+
+
+def test_cfip_interleaved_singbox_lines_same_comm_filtered_by_message_regex(tmp_path: Path) -> None:
+    """F9: cfip.service child sing-box inherits _COMM='cfip' via journald stream SO_PEERCRED.
+    Filtering by proxyMessageRegex passes sing-box lines (incl. ANSI and FATAL) while dropping
+    interleaved cfip supervisor lines before proxy_parse with zero false rejections."""
+    vrl = HERE / "vector"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    in_file = tmp_path / "in.ndjson"
+    out_file = tmp_path / "out.ndjson"
+    rej_file = tmp_path / "rejected.ndjson"
+
+    boot_id = "22222222-3333-4444-8555-666666666666"
+    base_us = 1798272100000000
+    # Exact sing-box header regex used by cos-gz-proxy (proxyMessageRegex):
+    singbox_re = (
+        r"^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)|"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\[\d+\])\s+"
+    )
+    events = [
+        # cfip own lines — all share _SYSTEMD_UNIT=cfip.service and _COMM=cfip
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": '2026/12/26 05:51:14 INFO host address family=4 host_ip=203.0.113.10 via=104.18.2.141',
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 500),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": '2026/12/26 05:51:13 WARN evicting from main pool (health check) ip=104.21.231.174 colo=LAX probe_failures=2',
+        },
+        # Child sing-box lines on the SAME inherited journald stream socket (_COMM=cfip!)
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 1000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": "+0000 2026-12-26 10:29:21 INFO [10 0ms] dns: exchanged A gz-target.example. 300 IN A 198.51.100.20",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 1500),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": "2026/12/26 05:52:22 INFO relay connection src=127.0.0.1:50302 dst=104.18.27.103:443 colo=HKG",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 2000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": "\x1b[32m+0000 2026-12-26 10:29:21 INFO\x1b[0m [77 0ms] inbound/shadowsocks[ss-in]: inbound connection from 10.77.0.20:51234",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 3000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": "+0000 2026-12-26 10:29:21 INFO [77 1ms] outbound/trojan[egress-yul]: outbound multiplex connection to 198.51.100.20:443",
+        },
+        # Child sing-box FATAL line must still enter proxy_parse and be surfaced as rejected (never silently dropped)
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 4000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "_COMM": "cfip",
+            "message": "+0000 2026-12-26 10:29:22 FATAL start service: listen tcp :7898: bind: address already in use",
+        },
+    ]
+    in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    route_cond = (
+        '(._SYSTEMD_UNIT == "cfip.service") && '
+        f"match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? \"\")), r'{singbox_re}')"
+    )
+
+    cfg = f"""
+data_dir = {json.dumps(str(data_dir))}
+
+[sources.in]
+type = "file"
+include = [{json.dumps(str(in_file))}]
+read_from = "beginning"
+
+[transforms.parse_in]
+type = "remap"
+inputs = ["in"]
+source = '. = parse_json!(.message)'
+
+[transforms.system_route]
+type = "route"
+inputs = ["parse_in"]
+[transforms.system_route.route]
+proxy = {json.dumps(route_cond)}
+
+[transforms.proxy_parse]
+type = "remap"
+inputs = ["system_route.proxy"]
+source = {json.dumps((vrl / "parse_proxy.vrl").read_text(encoding="utf-8"))}
+
+[transforms.proxy_route]
+type = "route"
+inputs = ["proxy_parse"]
+[transforms.proxy_route.route]
+to_dns_cache = '._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer"'
+rejected = '._proxy_kind == "rejected"'
+
+[transforms.proxy_dns_cache]
+type = "lua"
+version = "2"
+inputs = ["proxy_route.to_dns_cache"]
+hooks.process = "process"
+source = {json.dumps((vrl / "dns_cache.lua").read_text(encoding="utf-8"))}
+
+[transforms.proxy_reduce]
+type = "reduce"
+inputs = ["proxy_dns_cache"]
+group_by = ["host", "boot_id", "_proxy_unit", "conn_id"]
+expire_after_ms = 500
+flush_period_ms = 100
+ends_when = "._is_out == true"
+[transforms.proxy_reduce.merge_strategies]
+_time = "discard"
+_open_ts_us = "discard"
+_ts_s = "discard"
+_proxy_unit = "discard"
+inbound = "discard"
+src_ip = "discard"
+src_port = "discard"
+dst_ip = "discard"
+dst_port = "discard"
+dst_name = "discard"
+dst_name_source = "discard"
+_dns_dst_name = "discard"
+outbound = "retain"
+_has_in = "retain"
+_has_out = "retain"
+_is_out = "retain"
+_metric_source = "discard"
+
+[transforms.conn_finalize]
+type = "remap"
+inputs = ["proxy_reduce"]
+source = {json.dumps((vrl / "finalize_conn.vrl").read_text(encoding="utf-8"))}
+
+[transforms.conn_keep]
+type = "filter"
+inputs = ["conn_finalize"]
+condition = "._drop_event != true && ._conn_rejected != true"
+
+[sinks.out]
+type = "file"
+inputs = ["conn_keep"]
+path = {json.dumps(str(out_file))}
+encoding.codec = "json"
+
+[sinks.rej]
+type = "file"
+inputs = ["proxy_route.rejected"]
+path = {json.dumps(str(rej_file))}
+encoding.codec = "json"
+"""
+    cfg_path = tmp_path / "vector.toml"
+    cfg_path.write_text(cfg, encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-gz-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": boot_id,
+        "OBS_PROXY_SOURCE": "journald:cfip",
+        "OBS_PROXY_MULTI": "0",
+    }
+    proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
+    try:
+        import time
+
+        deadline = time.monotonic() + 10.0
+        rows: list[dict[str, Any]] = []
+        rej_rows: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            if out_file.exists() and rej_file.exists():
+                out_lines = [ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                rej_lines = [ln for ln in rej_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if len(out_lines) >= 1 and len(rej_lines) >= 1:
+                    rows = [json.loads(ln) for ln in out_lines]
+                    rej_rows = [json.loads(ln) for ln in rej_lines]
+                    break
+            time.sleep(0.2)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    assert len(rows) == 1, f"expected 1 sing-box conn event under _COMM=cfip, got: {rows}"
+    assert rows[0]["inbound"] == "ss-in"
+    assert rows[0]["outbound"] == "egress-yul"
+    assert rows[0]["dst_name"] == "gz-target.example"
+    assert len(rej_rows) == 1, f"expected only the 1 sing-box FATAL rejected (0 cfip lines), got: {rej_rows}"
+    assert rej_rows[0]["_metric_source"] == "journald:cfip"

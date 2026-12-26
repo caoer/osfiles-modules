@@ -38,7 +38,9 @@ let
   hasAudit = effectiveAuditPaths != [ ];
   hostFromHostname = cfg.hostFromHostname or false;
   storeUrlFromEnv = cfg.storeUrlFromEnv or false;
-  allProxyUnits = lib.unique (lib.optional (cfg.proxyUnit != null) cfg.proxyUnit ++ (cfg.extraProxyUnits or [ ]));
+  allProxyUnits = lib.unique (
+    lib.optional (cfg.proxyUnit != null) cfg.proxyUnit ++ (cfg.extraProxyUnits or [ ])
+  );
   hasProxy = cfg.enableProxy && allProxyUnits != [ ];
   multiProxy = hasProxy && builtins.length allProxyUnits > 1;
   hasProxyNs = hasProxy && cfg.proxyJournalNamespace != null;
@@ -54,13 +56,15 @@ let
   proxyUnitStr = if hasProxy then builtins.head allProxyUnits else "";
   rawProxyUnitExpr = lib.concatMapStringsSep " || " (u: ''._SYSTEMD_UNIT == "${u}"'') allProxyUnits;
   proxyUnitExpr =
-    if (cfg.proxyComm or null) != null then
-      ''(${rawProxyUnitExpr}) && ._COMM == "${cfg.proxyComm}"''
+    if (cfg.proxyMessageRegex or null) != null then
+      ''(${rawProxyUnitExpr}) && match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}')''
     else
       rawProxyUnitExpr;
   proxyNsStr = if hasProxyNs then cfg.proxyJournalNamespace else "";
   proxySourceLabel = if hasProxy then "journald:${lib.removeSuffix ".service" proxyUnitStr}" else "";
-  proxySourcesCsv = lib.concatMapStringsSep "," (u: "journald:${lib.removeSuffix ".service" u}") allProxyUnits;
+  proxySourcesCsv = lib.concatMapStringsSep "," (
+    u: "journald:${lib.removeSuffix ".service" u}"
+  ) allProxyUnits;
 
   # One unfiltered source per journal (R3-2): checkpoints always advance on
   # unfiltered entries so quiet filtered units never trigger false journal_gaps.
@@ -614,7 +618,10 @@ let
   vectorLaunch = pkgs.writeShellScript "obs-shipper-vector-start" ''
     set -euo pipefail
     export OBS_HOST=${
-      if hostFromHostname then ''"$(tr -d '\r\n' < /proc/sys/kernel/hostname)"'' else lib.escapeShellArg cfg.host
+      if hostFromHostname then
+        ''"$(tr -d '\r\n' < /proc/sys/kernel/hostname)"''
+      else
+        lib.escapeShellArg cfg.host
     }
     export OBS_CLASS=${lib.escapeShellArg cfg.class}
     export OBS_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"
