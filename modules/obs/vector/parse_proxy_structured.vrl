@@ -1,11 +1,17 @@
-# Parse post-U17 structured JSON proxy lines (`conn_origin = "structured"`).
-# Also accepts pre-U17 DNS lines to populate the shipper DNS join cache when
-# the structured line carries `dst_ip` without `dst_name` (R2-27, R2-28).
+# Parse structured JSON proxy lines (`conn_origin = "structured"`).
+# Also accepts DNS answer lines to populate the shipper DNS join cache when
+# the structured line carries `dst_ip` without `dst_name`.
 
 host_cfg = get_env_var("OBS_HOST") ?? "unknown"
 class_cfg = get_env_var("OBS_CLASS") ?? "desk"
 env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
-source_label = get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc"
+raw_unit = string(._SYSTEMD_UNIT) ?? ""
+unit_base = if raw_unit != "" {
+  replace(raw_unit, r'\.service$', "")
+} else {
+  replace(get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc", r'^journald:', "")
+}
+source_label = "journald:" + unit_base
 
 raw_boot = downcase(string(._BOOT_ID) ?? "")
 boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
@@ -159,4 +165,8 @@ if rt_err != null || rt_us <= 0 {
       }
     }
   }
+}
+
+if ._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer" {
+  ._proxy_unit = unit_base
 }

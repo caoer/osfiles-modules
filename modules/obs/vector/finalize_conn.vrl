@@ -56,7 +56,13 @@ if !is_structured && !has_in && !has_out {
       (!has_in) || (!has_out) || (inbound == "tun-in" && !has_proc)
     }
 
-    canonical = "v1|conn|" + host_v + "|" + boot_id + "|" + conn_id + "|" + open_ts_us
+    proxy_unit = string(._proxy_unit) ?? ""
+    multi_proxy = (get_env_var("OBS_PROXY_MULTI") ?? "0") == "1"
+    canonical = if multi_proxy && proxy_unit != "" {
+      "v1|conn|" + host_v + "|" + boot_id + "|" + proxy_unit + "|" + conn_id + "|" + open_ts_us
+    } else {
+      "v1|conn|" + host_v + "|" + boot_id + "|" + conn_id + "|" + open_ts_us
+    }
     event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
 
     prof_v = string(.profile) ?? ""

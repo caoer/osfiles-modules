@@ -1,4 +1,4 @@
-# modules/obs/mk-shipper-config.nix — Vector shipper config builder (U13 + U14).
+# modules/obs/mk-shipper-config.nix — Vector shipper config builder.
 #
 # Renders Vector TOML, build-time `vector validate --no-environment`, and
 # launcher (`vectorLaunch`, which reads startup journal cursor timestamps into
@@ -10,7 +10,6 @@
   lib,
   pkgs,
   cfg,
-  auditMountPath ? null,
   auditMountPaths ? [ ],
   sudoPkg ? pkgs.sudo,
   tokenEnvScript ? "",
@@ -35,16 +34,13 @@ let
     ${builtins.readFile ./obs-canary.py}
   '';
 
-  effectiveAuditPaths =
-    if auditMountPaths != [ ] then
-      auditMountPaths
-    else
-      lib.optional (cfg.auditFile != null && auditMountPath != null) auditMountPath;
+  effectiveAuditPaths = auditMountPaths;
   hasAudit = effectiveAuditPaths != [ ];
   hostFromHostname = cfg.hostFromHostname or false;
   storeUrlFromEnv = cfg.storeUrlFromEnv or false;
-  allProxyUnits = lib.optional (cfg.proxyUnit != null) cfg.proxyUnit ++ (cfg.extraProxyUnits or [ ]);
+  allProxyUnits = lib.unique (lib.optional (cfg.proxyUnit != null) cfg.proxyUnit ++ (cfg.extraProxyUnits or [ ]));
   hasProxy = cfg.enableProxy && allProxyUnits != [ ];
+  multiProxy = hasProxy && builtins.length allProxyUnits > 1;
   hasProxyNs = hasProxy && cfg.proxyJournalNamespace != null;
   canaryEnabled = hasProxy && cfg.canary.enable;
   hasDefaultJournal =
@@ -56,9 +52,15 @@ let
     || (hasProxy && !hasProxyNs);
 
   proxyUnitStr = if hasProxy then builtins.head allProxyUnits else "";
-  proxyUnitExpr = lib.concatMapStringsSep " || " (u: ''._SYSTEMD_UNIT == "${u}"'') allProxyUnits;
+  rawProxyUnitExpr = lib.concatMapStringsSep " || " (u: ''._SYSTEMD_UNIT == "${u}"'') allProxyUnits;
+  proxyUnitExpr =
+    if (cfg.proxyComm or null) != null then
+      ''(${rawProxyUnitExpr}) && ._COMM == "${cfg.proxyComm}"''
+    else
+      rawProxyUnitExpr;
   proxyNsStr = if hasProxyNs then cfg.proxyJournalNamespace else "";
   proxySourceLabel = if hasProxy then "journald:${lib.removeSuffix ".service" proxyUnitStr}" else "";
+  proxySourcesCsv = lib.concatMapStringsSep "," (u: "journald:${lib.removeSuffix ".service" u}") allProxyUnits;
 
   # One unfiltered source per journal (R3-2): checkpoints always advance on
   # unfiltered entries so quiet filtered units never trigger false journal_gaps.
@@ -91,6 +93,8 @@ let
     OBS_PROXY_UNIT = proxyUnitStr;
     OBS_PROXY_NAMESPACE = proxyNsStr;
     OBS_PROXY_SOURCE = proxySourceLabel;
+    OBS_PROXY_SOURCES = proxySourcesCsv;
+    OBS_PROXY_MULTI = if multiProxy then "1" else "0";
     OBS_AUDIT_FILE = lib.optionalString hasAudit (builtins.head effectiveAuditPaths);
     OBS_AUDIT_FILES = lib.concatStringsSep ":" effectiveAuditPaths;
     OBS_ENABLE_AUTH = if cfg.enableAuth then "1" else "0";
@@ -232,7 +236,7 @@ let
       };
     };
 
-    # Final defense-in-depth regex mask pass on every outbound event.
+    # Outbound schema/size validation pass on every outbound event.
     mask_out = {
       type = "remap";
       inputs = outboundInputs;
@@ -371,6 +375,7 @@ let
       group_by = [
         "host"
         "boot_id"
+        "_proxy_unit"
         "conn_id"
       ];
       expire_after_ms = cfg.reduceExpireMs;
@@ -378,10 +383,11 @@ let
       max_events = 8;
       ends_when = "._is_out == true";
       merge_strategies = {
-        # In Vector reduce, "discard" keeps the first line's value (contract § 5.1).
+        # In Vector reduce, "discard" keeps the first line's value.
         _time = "discard";
         _open_ts_us = "discard";
         _ts_s = "discard";
+        _proxy_unit = "discard";
         inbound = "discard";
         inbound_user = "discard";
         src_ip = "discard";
@@ -597,6 +603,7 @@ let
         OBS_CLASS=${lib.escapeShellArg cfg.class} \
         OBS_BOOT_ID="00000000-0000-4000-8000-000000000000" \
         OBS_PROXY_SOURCE=${lib.escapeShellArg proxySourceLabel} \
+        OBS_PROXY_MULTI=${if multiProxy then "1" else "0"} \
         OBS_STORE_TOKEN="validate-dummy-token" \
         OBS_STORE_URL=${lib.escapeShellArg cfg.storeUrl} \
         VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION="true" \
@@ -612,6 +619,7 @@ let
     export OBS_CLASS=${lib.escapeShellArg cfg.class}
     export OBS_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"
     export OBS_PROXY_SOURCE=${lib.escapeShellArg proxySourceLabel}
+    export OBS_PROXY_MULTI=${if multiProxy then "1" else "0"}
     export OBS_SUDO_EXE=${lib.escapeShellArg "${sudoPkg}/bin/sudo"}
     export OBS_JOURNAL_STARTS="$(OBS_DATA_DIR=${lib.escapeShellArg cfg.dataDir} OBS_JOURNAL_PROBES=${lib.escapeShellArg journalProbesJson} ${obsHbEmit}/bin/obs-hb-emit --read-starts)"
     export VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION="true"

@@ -1,5 +1,5 @@
-# Parse pre-U17 sing-box / sing-box-ucc-ucc journald lines for the `conn` stream
-# and the shipper DNS join cache (modules/obs/contract.md § 4.1, § 5; R2-27, R2-33).
+# Parse sing-box / sing-box-ucc-ucc journald lines for the `conn` stream
+# and the shipper DNS join cache.
 #
 # Output classification (`._proxy_kind`):
 #   "conn_line"     -> feed into dns_cache -> reduce -> finalize_conn
@@ -10,7 +10,13 @@
 host_cfg = get_env_var("OBS_HOST") ?? "unknown"
 class_cfg = get_env_var("OBS_CLASS") ?? "desk"
 env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
-source_label = get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc"
+raw_unit = string(._SYSTEMD_UNIT) ?? ""
+unit_base = if raw_unit != "" {
+  replace(raw_unit, r'\.service$', "")
+} else {
+  replace(get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc", r'^journald:', "")
+}
+source_label = "journald:" + unit_base
 
 # Normalize _BOOT_ID (systemd 32-hex without hyphens -> lowercase dashed UUID).
 raw_boot = downcase(string(._BOOT_ID) ?? "")
@@ -512,4 +518,8 @@ if rt_err != null || rt_us <= 0 {
       }
     }
   }
+}
+
+if ._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer" {
+  ._proxy_unit = unit_base
 }

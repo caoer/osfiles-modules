@@ -240,7 +240,6 @@ in
 
     systemd.services."systemd-journald@${cfg.namespace}" = {
       overrideStrategy = "asDropin";
-      wantedBy = [ "multi-user.target" ];
       restartTriggers = [ config.environment.etc.${nsConfPath}.source ];
       stopIfChanged = false;
     };

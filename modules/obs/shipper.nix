@@ -1,14 +1,13 @@
-# modules/obs/shipper.nix — Fleet observability log shipper (U13 + U14).
+# modules/obs/shipper.nix — Fleet observability log shipper.
 #
 # Turns a NixOS host's journals (one consolidated default-journal source routed
 # by kernel-trusted metadata for sshd/sudo `auth`, hypervisor kernel firewall
 # `kfw`, hypervisor systemd guest lifecycle `guest`, journald suppression
-# notices, and optional hourly `canary`, plus an optional single proxy unit
-# with optional existing journal namespace), optional desk audit file
-# (`audit.jsonl`), and 60s heartbeat into contract-compliant NDJSON events
-# (modules/obs/contract.md, schema_v = 1) shipped over HTTP/HTTPS+zstd to
-# obs-fleet-door with a bounded disk buffer (`when_full = "block"`, end-to-end
-# acknowledgements on).
+# notices, and optional hourly `canary`, plus one or more proxy units with an
+# optional existing journal namespace), optional audit files (`audit.jsonl`),
+# and 60s heartbeat into schema_v = 1 NDJSON events shipped over HTTP/HTTPS+zstd
+# to obs-fleet-door with a bounded disk buffer (`when_full = "block"`,
+# end-to-end acknowledgements on).
 #
 # Defines `systemd.services.vector` directly (without `services.vector`, which
 # mutates `environment.systemPackages` and triggers unrelated `dbus-broker` /
@@ -68,7 +67,7 @@ let
 in
 {
   options.osf.obs.shipper = {
-    enable = lib.mkEnableOption "fleet observability Vector log shipper (U13/U14)";
+    enable = lib.mkEnableOption "fleet observability Vector log shipper";
 
     package = lib.mkPackageOption pkgs "vector" { };
 
@@ -97,13 +96,13 @@ in
         "mac"
       ];
       default = "desk";
-      description = "Host class in the observability contract (modules/obs/contract.md § 3).";
+      description = "Host class in the observability schema.";
     };
 
     storeUrl = lib.mkOption {
       type = lib.types.str;
       default = "https://fleet-logs.0xdao.app/insert/jsonline";
-      description = "VictoriaLogs / obs-fleet-door JSON-line ingest endpoint URL (U11).";
+      description = "VictoriaLogs / obs-fleet-door JSON-line ingest endpoint URL.";
     };
 
     storeUrlFromEnv = lib.mkOption {
@@ -148,6 +147,12 @@ in
       description = "Additional proxy systemd unit names shipped into `conn` alongside proxyUnit.";
     };
 
+    proxyComm = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional kernel-trusted journald _COMM filter on proxy units (e.g. \"sing-box\" when a supervisor unit like cfip.service spawns sing-box as a child process).";
+    };
+
     proxyJournalNamespace = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -157,19 +162,19 @@ in
     proxyStructured = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "When true (post-U17), parse structured JSON proxy lines directly instead of running the 4-line reduce window.";
+      description = "When true, parse structured JSON proxy lines directly instead of running the 4-line reduce window.";
     };
 
     reduceExpireMs = lib.mkOption {
       type = lib.types.ints.positive;
       default = 2000;
-      description = "Pre-U17 proxy connection reduce window in milliseconds (contract § 5.1: 2000ms).";
+      description = "Proxy connection reduce window in milliseconds (default 2000ms).";
     };
 
     auditFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = if cfg.class == "desk" then "/home/caoer115/.local/share/ucc/logs/audit.jsonl" else null;
-      description = "Path to the desk audit NDJSON file (U16); defaults null on non-desk classes.";
+      default = null;
+      description = "Path to an audit NDJSON file (must be set explicitly by the host).";
     };
 
     auditFiles = lib.mkOption {
@@ -224,6 +229,18 @@ in
       type = lib.types.str;
       default = "/var/lib/vector";
       description = "Vector state directory holding checkpoints, disk buffer WAL, and startup gap records.";
+    };
+
+    dynamicUser = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Run vector.service with DynamicUser=true; set false on impermanent hosts persisting /var/lib/vector directly without /var/lib/private.";
+    };
+
+    requiresMountsFor = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Optional systemd RequiresMountsFor paths (e.g. persistent state directory on impermanent hosts).";
     };
 
     threads = lib.mkOption {
@@ -342,9 +359,18 @@ in
       }
       {
         assertion = !cfg.enableProxy || built.hasProxy;
-        message = "osf.obs.shipper.enableProxy is true but proxyUnit is null.";
+        message = "osf.obs.shipper.enableProxy is true but neither proxyUnit nor extraProxyUnits is set.";
       }
     ];
+
+    users = lib.mkIf (!cfg.dynamicUser) {
+      groups.vector = { };
+      users.vector = {
+        isSystemUser = true;
+        group = "vector";
+        extraGroups = suppGroups;
+      };
+    };
 
     systemd = {
       services = {
@@ -353,13 +379,16 @@ in
           wantedBy = [ "multi-user.target" ];
           after = [ "network-online.target" ];
           wants = [ "network-online.target" ];
-          unitConfig.StartLimitIntervalSec = 0;
+          unitConfig = {
+            StartLimitIntervalSec = 0;
+          }
+          // lib.optionalAttrs (cfg.requiresMountsFor != [ ]) {
+            RequiresMountsFor = cfg.requiresMountsFor;
+          };
           serviceConfig = {
             ExecStart = "${built.vectorLaunch}";
             Restart = "always";
             RestartSec = "5s";
-            DynamicUser = true;
-            SupplementaryGroups = suppGroups;
             StateDirectoryMode = "0750";
             UMask = "0027";
             NoNewPrivileges = true;
@@ -368,6 +397,19 @@ in
             MemoryMax = cfg.memoryMax;
             TimeoutStopSec = cfg.gracefulShutdownLimitSecs + 15;
           }
+          // (
+            if cfg.dynamicUser then
+              {
+                DynamicUser = true;
+                SupplementaryGroups = suppGroups;
+              }
+            else
+              {
+                User = "vector";
+                Group = "vector";
+                SupplementaryGroups = suppGroups;
+              }
+          )
           // lib.optionalAttrs (cfg.dataDir == "/var/lib/vector") {
             StateDirectory = "vector";
           }

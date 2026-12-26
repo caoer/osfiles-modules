@@ -900,12 +900,20 @@ def resolve_host() -> str:
 
 def probe_audit_oldest_multi(audit_paths: list[str]) -> str | None:
     """Return the oldest valid RFC 3339 UTC Z `_time` across one or more audit paths."""
-    oldest: str | None = None
+    oldest_ts: str | None = None
+    oldest_dt: datetime | None = None
     for p in audit_paths:
         ts = probe_audit_oldest(p)
-        if ts and (oldest is None or ts < oldest):
-            oldest = ts
-    return oldest
+        if not ts:
+            continue
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if oldest_dt is None or dt < oldest_dt:
+            oldest_dt = dt
+            oldest_ts = ts
+    return oldest_ts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -933,13 +941,19 @@ def main(argv: list[str] | None = None) -> int:
 
     proxy_enabled = os.environ.get("OBS_PROXY_ENABLED", "1") == "1"
     proxy_unit = os.environ.get("OBS_PROXY_UNIT", "sing-box-ucc-ucc.service").strip() if proxy_enabled else ""
-    proxy_source = os.environ.get("OBS_PROXY_SOURCE", "").strip() or (
-        f"journald:{proxy_unit.removesuffix('.service')}" if proxy_unit else ""
-    )
+    raw_proxy_sources = os.environ.get("OBS_PROXY_SOURCES", "").strip()
+    if proxy_enabled and raw_proxy_sources:
+        proxy_sources = [s.strip() for s in raw_proxy_sources.split(",") if s.strip()]
+    else:
+        proxy_source = os.environ.get("OBS_PROXY_SOURCE", "").strip() or (
+            f"journald:{proxy_unit.removesuffix('.service')}" if proxy_unit else ""
+        )
+        proxy_sources = [proxy_source] if (proxy_enabled and proxy_unit and proxy_source) else []
 
     configured_sources: list[str] = []
-    if proxy_enabled and proxy_unit and proxy_source:
-        configured_sources.append(proxy_source)
+    for src in proxy_sources:
+        if src not in configured_sources:
+            configured_sources.append(src)
     if audit_files:
         configured_sources.append("file:audit.jsonl")
     if enable_auth:

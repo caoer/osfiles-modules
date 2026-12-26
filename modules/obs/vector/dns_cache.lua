@@ -125,7 +125,8 @@ local function correlate_conn_line(log, ts_s)
   if not bid or not cid or cid == "" then
     return
   end
-  local key = tostring(bid) .. "|" .. tostring(cid)
+  local unit = tostring(log._proxy_unit or "")
+  local key = unit .. "|" .. tostring(bid) .. "|" .. tostring(cid)
   local existing = conn_entries[key]
 
   -- Expire stale entries or start a fresh open on genuine conn_id reuse
@@ -220,6 +221,7 @@ function process(event, emit)
   end
 
   local kind = log._proxy_kind
+  local unit = tostring(log._proxy_unit or "")
   if kind == "dns_answer" then
     local ip = log._dns_ip
     local fqdn = log._dns_fqdn
@@ -231,9 +233,9 @@ function process(event, emit)
       ttl = 3600
     end
     if ip and fqdn then
-      put(ip, fqdn, ts_s + ttl)
+      put(unit .. "|" .. tostring(ip), fqdn, ts_s + ttl)
     end
-    -- Raw DNS lines are dropped after updating the cache (contract § 5.2).
+    -- Raw DNS lines are dropped after updating the cache.
     return
   end
 
@@ -242,7 +244,7 @@ function process(event, emit)
     local dst_name = log.dst_name
     local ts_s = tonumber(log._ts_s) or os.time()
     if dst_ip and (not dst_name or dst_name == "") then
-      local fqdn = get(dst_ip, ts_s)
+      local fqdn = get(unit .. "|" .. tostring(dst_ip), ts_s)
       if fqdn then
         log._dns_dst_name = fqdn
       end

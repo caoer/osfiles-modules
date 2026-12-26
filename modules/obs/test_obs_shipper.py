@@ -1,0 +1,199 @@
+"""Focused tests for osfiles-modules/modules/obs (multi-proxy isolation, RFC 3339 audit oldest, proxy-journal)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_hb_emit() -> Any:
+    spec = importlib.util.spec_from_file_location("obs_hb_emit", HERE / "obs-hb-emit.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_probe_audit_oldest_multi_parses_variable_precision_rfc3339(tmp_path: Path) -> None:
+    """F10(c): whole-second Z must compare older than fractional .500Z at the same second."""
+    hb = _load_hb_emit()
+    f1 = tmp_path / "u1.jsonl"
+    f2 = tmp_path / "u2.jsonl"
+    f1.write_text('{"_time":"2026-12-26T00:00:00.500Z","stream":"seat"}\n', encoding="utf-8")
+    f2.write_text('{"_time":"2026-12-26T00:00:00Z","stream":"seat"}\n', encoding="utf-8")
+    assert hb.probe_audit_oldest_multi([str(f1), str(f2)]) == "2026-12-26T00:00:00Z"
+    assert hb.probe_audit_oldest_multi([str(f2), str(f1)]) == "2026-12-26T00:00:00Z"
+
+
+def test_proxy_journal_has_no_multi_user_wantedby_and_no_dead_audit_nix() -> None:
+    """F11: template unit drop-in must not set wantedBy = [ multi-user.target ]; dead audit.nix removed."""
+    pj = (HERE / "proxy-journal.nix").read_text(encoding="utf-8")
+    assert 'wantedBy = [ "multi-user.target" ];' not in pj
+    assert not (HERE / "audit.nix").exists()
+
+
+def test_multi_proxy_unit_isolation_dns_reduce_and_event_id(tmp_path: Path) -> None:
+    """F7: two proxy daemons with colliding conn_id and dst_ip stay isolated in DNS, reduce, and event_id."""
+    vrl = HERE / "vector"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    in_file = tmp_path / "in.ndjson"
+    out_file = tmp_path / "out.ndjson"
+
+    boot_id = "11111111-2222-4333-8444-555555555555"
+    base_us = 1798272000000000
+    events = [
+        # Daemon A DNS answer + inbound + outbound (conn_id 42)
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us),
+            "_SYSTEMD_UNIT": "sing-box-proxy.service",
+            "message": "INFO[0001] [1 0ms] dns: exchanged A alpha.example. 300 IN A 198.51.100.10",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 1000),
+            "_SYSTEMD_UNIT": "sing-box-proxy.service",
+            "message": "INFO[0001] [42 0ms] inbound/mixed[mixed-in]: inbound connection from 10.60.1.5:50000",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 2000),
+            "_SYSTEMD_UNIT": "sing-box-proxy.service",
+            "message": "INFO[0001] [42 1ms] outbound/direct[direct-a]: outbound connection to 198.51.100.10:443",
+        },
+        # Daemon B DNS answer + inbound + outbound (SAME conn_id 42, SAME dst_ip, SAME timestamp!)
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us),
+            "_SYSTEMD_UNIT": "sing-box-cfip.service",
+            "message": "INFO[0001] [2 0ms] dns: exchanged A beta.example. 300 IN A 198.51.100.10",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 1000),
+            "_SYSTEMD_UNIT": "sing-box-cfip.service",
+            "message": "INFO[0001] [42 0ms] inbound/mixed[mixed-in]: inbound connection from 10.60.1.6:50001",
+        },
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + 2000),
+            "_SYSTEMD_UNIT": "sing-box-cfip.service",
+            "message": "INFO[0001] [42 1ms] outbound/direct[cfip-out]: outbound connection to 198.51.100.10:443",
+        },
+    ]
+    in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    cfg = f"""
+data_dir = {json.dumps(str(data_dir))}
+
+[sources.in]
+type = "file"
+include = [{json.dumps(str(in_file))}]
+read_from = "beginning"
+
+[transforms.parse_in]
+type = "remap"
+inputs = ["in"]
+source = '. = parse_json!(.message)'
+
+[transforms.proxy_parse]
+type = "remap"
+inputs = ["parse_in"]
+source = {json.dumps((vrl / "parse_proxy.vrl").read_text(encoding="utf-8"))}
+
+[transforms.proxy_route]
+type = "route"
+inputs = ["proxy_parse"]
+[transforms.proxy_route.route]
+to_dns_cache = '._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer"'
+
+[transforms.proxy_dns_cache]
+type = "lua"
+version = "2"
+inputs = ["proxy_route.to_dns_cache"]
+hooks.process = "process"
+source = {json.dumps((vrl / "dns_cache.lua").read_text(encoding="utf-8"))}
+
+[transforms.proxy_reduce]
+type = "reduce"
+inputs = ["proxy_dns_cache"]
+group_by = ["host", "boot_id", "_proxy_unit", "conn_id"]
+expire_after_ms = 500
+flush_period_ms = 100
+ends_when = "._is_out == true"
+[transforms.proxy_reduce.merge_strategies]
+_time = "discard"
+_open_ts_us = "discard"
+_ts_s = "discard"
+_proxy_unit = "discard"
+inbound = "discard"
+src_ip = "discard"
+src_port = "discard"
+dst_ip = "discard"
+dst_port = "discard"
+dst_name = "discard"
+dst_name_source = "discard"
+_dns_dst_name = "discard"
+outbound = "retain"
+_has_in = "retain"
+_has_out = "retain"
+_is_out = "retain"
+_metric_source = "discard"
+
+[transforms.conn_finalize]
+type = "remap"
+inputs = ["proxy_reduce"]
+source = {json.dumps((vrl / "finalize_conn.vrl").read_text(encoding="utf-8"))}
+
+[transforms.conn_keep]
+type = "filter"
+inputs = ["conn_finalize"]
+condition = "._drop_event != true && ._conn_rejected != true"
+
+[sinks.out]
+type = "file"
+inputs = ["conn_keep"]
+path = {json.dumps(str(out_file))}
+encoding.codec = "json"
+"""
+    cfg_path = tmp_path / "vector.toml"
+    cfg_path.write_text(cfg, encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-stex-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": boot_id,
+        "OBS_PROXY_SOURCE": "journald:sing-box-proxy",
+        "OBS_PROXY_MULTI": "1",
+    }
+    proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
+    try:
+        import time
+
+        deadline = time.monotonic() + 10.0
+        rows: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            if out_file.exists():
+                lines = [ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    rows = [json.loads(ln) for ln in lines]
+                    break
+            time.sleep(0.2)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    assert len(rows) == 2, f"expected 2 isolated conn events, got: {rows}"
+    by_out = {r["outbound"]: r for r in rows}
+    assert set(by_out) == {"direct-a", "cfip-out"}
+    assert by_out["direct-a"]["dst_name"] == "alpha.example"
+    assert by_out["cfip-out"]["dst_name"] == "beta.example"
+    assert by_out["direct-a"]["event_id"] != by_out["cfip-out"]["event_id"]
