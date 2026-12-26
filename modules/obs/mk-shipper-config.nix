@@ -380,7 +380,9 @@ let
         "host"
         "boot_id"
         "_proxy_unit"
+        "_inv_id"
         "conn_id"
+        "_open_ts_us"
       ];
       expire_after_ms = cfg.reduceExpireMs;
       flush_period_ms = 250;
@@ -389,7 +391,6 @@ let
       merge_strategies = {
         # In Vector reduce, "discard" keeps the first line's value.
         _time = "discard";
-        _open_ts_us = "discard";
         _ts_s = "discard";
         _proxy_unit = "discard";
         inbound = "discard";
@@ -406,6 +407,8 @@ let
         profile = "retain";
         outbound = "retain";
         _has_in = "retain";
+        _has_in_from = "retain";
+        _has_in_to = "retain";
         _has_out = "retain";
         _has_proc = "retain";
         _is_out = "retain";

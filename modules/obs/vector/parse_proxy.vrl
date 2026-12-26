@@ -1,5 +1,5 @@
-# Parse sing-box / sing-box-ucc-ucc journald lines for the `conn` stream
-# and the shipper DNS join cache.
+# Parse pre-U17 sing-box / sing-box-ucc-ucc journald lines for the `conn` stream
+# and the shipper DNS join cache (modules/obs/contract.md § 4.1, § 5; R2-27, R2-33).
 #
 # Output classification (`._proxy_kind`):
 #   "conn_line"     -> feed into dns_cache -> reduce -> finalize_conn
@@ -26,6 +26,17 @@ boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
   raw_boot
 } else {
   downcase(env_boot_id)
+}
+
+# Carry systemd invocation (or PID fallback) so proxy restarts isolate conn_id reuse.
+raw_inv = string(._SYSTEMD_INVOCATION_ID) ?? ""
+raw_pid = string(._PID) ?? ""
+inv_id = if raw_inv != "" {
+  raw_inv
+} else if raw_pid != "" {
+  "pid:" + raw_pid
+} else {
+  ""
 }
 
 # Derive UTC timestamp strictly from journald __REALTIME_TIMESTAMP (contract § 2.4).
@@ -91,8 +102,10 @@ if rt_err != null || rt_us <= 0 {
           "_metric_source": source_label,
         }
       } else if level == "WARN" {
-        # Only drop the known TUN `stack` deprecation notice on WARN.
-        if !has_cid && match(rest, r'^`stack` option in TUN is deprecated in sing-box\b') {
+        # Drop known benign TUN `stack` deprecation and public-port ShadowTLS
+        # scanner HMAC/session-ID probe failures; reject unknown WARN formats.
+        if (!has_cid && match(rest, r'^`stack` option in TUN is deprecated in sing-box\b')) ||
+           (has_cid && match(rest, r'^inbound/shadowtls\[[^\]]+\]:\s+client hello verify failed:')) {
           . = {
             "_proxy_kind": "expected_drop",
             "_metric_source": source_label,
@@ -104,9 +117,12 @@ if rt_err != null || rt_us <= 0 {
           }
         }
       } else if level == "ERROR" {
-        # Allow ERROR only for routine per-connection dial/close errors.
-        if has_cid && (starts_with(rest, "connection:") || starts_with(rest, "inbound/")) &&
-           match(rest, r'^(?:connection:\s+(?:open (?:packet )?connection to|listen packet connection|connection (?:upload|download) (?:finished|closed|handshake)|packet (?:upload|download) (?:finished|closed))|inbound/[^\[]+\[[^\]]+\]:\s+connection closed:)') {
+        # Allow ERROR only for routine per-connection dial/close/handshake/probe
+        # errors and clean naive HTTP server listener shutdown.
+        if (has_cid && (starts_with(rest, "connection:") || starts_with(rest, "inbound/")) &&
+            match(rest, r'^(?:connection:\s+(?:open (?:packet )?connection to|listen packet connection|report handshake success:|connection (?:upload|download) (?:finished|closed|handshake)|packet (?:upload|download) (?:finished|closed))|inbound/[^\[]+\[[^\]]+\]:\s+(?:connection closed:|process connection from\s+))')) ||
+           (!has_cid && starts_with(rest, "inbound/") &&
+            match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+http server serve error:\s+.*use of closed network connection$')) {
           . = {
             "_proxy_kind": "expected_drop",
             "_metric_source": source_label,
@@ -167,7 +183,8 @@ if rt_err != null || rt_us <= 0 {
            match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:\[[^\]]+\]\s+)?inbound (?:legacy )?UoT\b') ||
            match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:\[[^\]]+\]\s+)?inbound connection to :0$') ||
            match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+connection closed:') ||
-           (!has_cid && match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:started at|tcp server started at|udp server started at)\b')) {
+           (!has_cid && match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:started at|tcp server started at|udp server started at)\b')) ||
+           (!has_cid && match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:maintenance:\s+(?:reloaded ARI with newer one in storage:|updated and stored ACME renewal information:|started background certificate maintenance:|stopped background certificate maintenance:)|\.acme_client:\s+got renewal info:|updated and stored ACME renewal information:)(?:\s+|$)')) {
           . = {
             "_proxy_kind": "expected_drop",
             "_metric_source": source_label,
@@ -185,12 +202,14 @@ if rt_err != null || rt_us <= 0 {
               "host": host_cfg,
               "class": class_cfg,
               "boot_id": boot_id,
+              "_inv_id": inv_id,
               "conn_id": conn_id,
               "_time": time_utc,
               "_open_ts_us": rt_us_str,
               "_ts_s": ts_secs,
               "inbound": inbound_tag,
               "_has_in": true,
+              "_is_in_from": true,
             }
             if is_string(in_from.user) && string!(in_from.user) != "" {
               ev.inbound_user = string!(in_from.user)
@@ -240,12 +259,14 @@ if rt_err != null || rt_us <= 0 {
               "host": host_cfg,
               "class": class_cfg,
               "boot_id": boot_id,
+              "_inv_id": inv_id,
               "conn_id": conn_id,
               "_time": time_utc,
               "_open_ts_us": rt_us_str,
               "_ts_s": ts_secs,
               "inbound": string!(in_to.inbound),
               "_has_in": true,
+              "_is_in_to": true,
             }
             if is_string(in_to.user) && string!(in_to.user) != "" {
               ev.inbound_user = string!(in_to.user)
@@ -330,6 +351,7 @@ if rt_err != null || rt_us <= 0 {
               "host": host_cfg,
               "class": class_cfg,
               "boot_id": boot_id,
+              "_inv_id": inv_id,
               "conn_id": conn_id,
               "_time": time_utc,
               "_open_ts_us": rt_us_str,
@@ -398,7 +420,8 @@ if rt_err != null || rt_us <= 0 {
             "_proxy_kind": "rejected",
             "_metric_source": source_label,
           }
-        } else if match(rest, r'^router:\s+(?:found fakeip domain:|found reserve mapped domain:|found neighbor|found user id:|found package name:|pre-match:\s+forward\b|failed to search process:)') {
+        } else if match(rest, r'^router:\s+(?:found fakeip domain:|found reserve mapped domain:|found neighbor|found package name:|pre-match:\s+forward\b|failed to search process:)') ||
+           match(rest, r'^router:\s+found user id:\s+-?\d+$') {
           . = {
             "_proxy_kind": "expected_drop",
             "_metric_source": source_label,
@@ -416,6 +439,7 @@ if rt_err != null || rt_us <= 0 {
               "host": host_cfg,
               "class": class_cfg,
               "boot_id": boot_id,
+              "_inv_id": inv_id,
               "conn_id": conn_id,
               "_time": time_utc,
               "_open_ts_us": rt_us_str,
@@ -432,7 +456,7 @@ if rt_err != null || rt_us <= 0 {
           } else {
             proc_uid_m, proc_uid_err = parse_regex(
               rest,
-              r'^router:\s+found process path:\s+(?P<path>[^\s,]+(?:\s+\(deleted\))?)(?:,\s+user id:\s+\d+)?$'
+              r'^router:\s+found process path:\s+(?P<path>[^\s,]+(?:\s+\(deleted\))?)(?:,\s+user id:\s+-?\d+)?$'
             )
             if proc_uid_err == null {
               ppath = strip_whitespace(string!(proc_uid_m.path))
@@ -442,6 +466,7 @@ if rt_err != null || rt_us <= 0 {
                 "host": host_cfg,
                 "class": class_cfg,
                 "boot_id": boot_id,
+                "_inv_id": inv_id,
                 "conn_id": conn_id,
                 "_time": time_utc,
                 "_open_ts_us": rt_us_str,
@@ -473,6 +498,7 @@ if rt_err != null || rt_us <= 0 {
               "host": host_cfg,
               "class": class_cfg,
               "boot_id": boot_id,
+              "_inv_id": inv_id,
               "conn_id": conn_id,
               "_time": time_utc,
               "_open_ts_us": rt_us_str,
@@ -504,7 +530,7 @@ if rt_err != null || rt_us <= 0 {
             "_metric_source": source_label,
           }
         }
-      } else if !has_cid && match(rest, r'^(?:sing-box (?:pre-)?started\b|network:\s+updated\b|clash-api:\s+(?:downloading external ui\b|restful api listening at\s+))') {
+      } else if !has_cid && match(rest, r'^(?:sing-box (?:pre-)?started\b|network:\s+updated\b|clash-api:\s+(?:downloading external ui\b|restful api listening at\s+)|v2ray-api:\s+grpc server started at\s+)') {
         # 6. Un-keyed daemon lifecycle lines
         . = {
           "_proxy_kind": "expected_drop",

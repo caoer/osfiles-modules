@@ -2,15 +2,20 @@
 # allowlisted `conn` event matching modules/obs/contract.md § 3, § 4.1, § 5.
 #
 # Lone `router: found process path` groups (from DNS packets or stray packets
-# with neither inbound nor outbound connection lines) are dropped cleanly with
-# `_drop_event = true`.
+# with neither inbound nor outbound connection lines) and pre-auth / outer-
+# handshake-only `inbound connection from` groups (scanner probes failing
+# TLS/REALITY/ShadowTLS before sending a destination, or ShadowTLS outer
+# wrapper conn_ids whose inner proxied connection carries its own conn_id)
+# are dropped cleanly with `_drop_event = true`.
 
 is_structured = (string(.conn_origin) ?? "") == "structured"
 has_in = bool(._has_in) ?? false
+has_in_from = bool(._has_in_from) ?? false
+has_in_to = bool(._has_in_to) ?? false
 has_out = bool(._has_out) ?? false
 has_proc = bool(._has_proc) ?? false
 
-if !is_structured && !has_in && !has_out {
+if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in_from)) {
   . = { "_drop_event": true }
 } else {
   host_v = string(.host) ?? "unknown"
@@ -26,12 +31,13 @@ if !is_structured && !has_in && !has_out {
   dst_port = int(.dst_port) ?? 0
 
   # Resolve dst_name and dst_name_source (contract § 4.1, § 5.2).
+  fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.[a-z0-9-]*[a-z][a-z0-9-]*$'
   dst_name = ""
   dst_name_source = "none"
-  if dst_name_raw != "" && match(dst_name_raw, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+  if dst_name_raw != "" && match(dst_name_raw, fqdn_re) {
     dst_name = dst_name_raw
     dst_name_source = if (string(.dst_name_source) ?? "") == "dns" { "dns" } else { "sniff" }
-  } else if dns_dst_name != "" && match(dns_dst_name, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+  } else if dns_dst_name != "" && match(dns_dst_name, fqdn_re) {
     dst_name = dns_dst_name
     dst_name_source = "dns"
   }

@@ -87,7 +87,10 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
 
     if acc_err == null {
       ip_s = string!(acc.ip)
-      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+      p = parse_int(acc.port) ?? 0
+      is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
+      is_vsock = ip_s == "UNKNOWN" && p == 65535
+      if !is_ip && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -105,13 +108,13 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
         }
         raw_u = strip_whitespace(string!(acc.user))
         u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
-        p = parse_int(acc.port) ?? 0
+        src_label = if is_ip { ip_s } else { "vsock" }
         ev = {
           "_auth_kind": "emit",
           "_metric_source": source_label,
           "schema_v": 1,
           "_time": time_utc,
-          "_msg": slice!("auth sshd accept user=" + u + " src=" + ip_s + " method=" + method, 0, 512),
+          "_msg": slice!("auth sshd accept user=" + u + " src=" + src_label + " method=" + method, 0, 512),
           "event_id": event_id,
           "host": host_cfg,
           "class": class_cfg,
@@ -120,10 +123,12 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
           "service": "sshd",
           "user": u,
           "result": "accept",
-          "src_ip": ip_s,
           "method": method,
         }
-        if p >= 1 && p <= 65535 { ev.src_port = p }
+        if is_ip {
+          ev.src_ip = ip_s
+          if p >= 1 && p <= 65535 { ev.src_port = p }
+        }
         if method == "publickey" && is_string(acc.fp) && string!(acc.fp) != "" {
           ev.key_fp = string!(acc.fp)
         }
@@ -131,7 +136,10 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       }
     } else if fail_err == null {
       ip_s = string!(fail_m.ip)
-      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+      p = parse_int(fail_m.port) ?? 0
+      is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
+      is_vsock = ip_s == "UNKNOWN" && p == 65535
+      if !is_ip && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -149,13 +157,13 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
         }
         raw_u = strip_whitespace(string!(fail_m.user))
         u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
-        p = parse_int(fail_m.port) ?? 0
+        src_label = if is_ip { ip_s } else { "vsock" }
         ev = {
           "_auth_kind": "emit",
           "_metric_source": source_label,
           "schema_v": 1,
           "_time": time_utc,
-          "_msg": slice!("auth sshd deny user=" + u + " src=" + ip_s + " method=" + method, 0, 512),
+          "_msg": slice!("auth sshd deny user=" + u + " src=" + src_label + " method=" + method, 0, 512),
           "event_id": event_id,
           "host": host_cfg,
           "class": class_cfg,
@@ -164,10 +172,12 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
           "service": "sshd",
           "user": u,
           "result": "deny",
-          "src_ip": ip_s,
           "method": method,
         }
-        if p >= 1 && p <= 65535 { ev.src_port = p }
+        if is_ip {
+          ev.src_ip = ip_s
+          if p >= 1 && p <= 65535 { ev.src_port = p }
+        }
         if method == "publickey" && is_string(fail_m.fp) && string!(fail_m.fp) != "" {
           ev.key_fp = string!(fail_m.fp)
         }
@@ -175,7 +185,10 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       }
     } else if inv_err == null {
       ip_s = string!(inv_m.ip)
-      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+      p = parse_int(inv_m.port) ?? 0
+      is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
+      is_vsock = ip_s == "UNKNOWN" && p == 65535
+      if !is_ip && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -183,13 +196,13 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       } else {
         raw_u = strip_whitespace(string!(inv_m.user))
         u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
-        p = parse_int(inv_m.port) ?? 0
+        src_label = if is_ip { ip_s } else { "vsock" }
         ev = {
           "_auth_kind": "emit",
           "_metric_source": source_label,
           "schema_v": 1,
           "_time": time_utc,
-          "_msg": slice!("auth sshd deny user=" + u + " src=" + ip_s, 0, 512),
+          "_msg": slice!("auth sshd deny user=" + u + " src=" + src_label, 0, 512),
           "event_id": event_id,
           "host": host_cfg,
           "class": class_cfg,
@@ -198,14 +211,19 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
           "service": "sshd",
           "user": u,
           "result": "deny",
-          "src_ip": ip_s,
         }
-        if p >= 1 && p <= 65535 { ev.src_port = p }
+        if is_ip {
+          ev.src_ip = ip_s
+          if p >= 1 && p <= 65535 { ev.src_port = p }
+        }
         . = ev
       }
     } else if cc_auth_err == null {
       ip_s = string!(cc_auth.ip)
-      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+      p = parse_int(cc_auth.port) ?? 0
+      is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
+      is_vsock = ip_s == "UNKNOWN" && p == 65535
+      if !is_ip && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -213,13 +231,13 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       } else {
         raw_u = strip_whitespace(string!(cc_auth.user))
         u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
-        p = parse_int(cc_auth.port) ?? 0
+        src_label = if is_ip { ip_s } else { "vsock" }
         ev = {
           "_auth_kind": "emit",
           "_metric_source": source_label,
           "schema_v": 1,
           "_time": time_utc,
-          "_msg": slice!("auth sshd deny user=" + u + " src=" + ip_s, 0, 512),
+          "_msg": slice!("auth sshd deny user=" + u + " src=" + src_label, 0, 512),
           "event_id": event_id,
           "host": host_cfg,
           "class": class_cfg,
@@ -228,9 +246,11 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
           "service": "sshd",
           "user": u,
           "result": "deny",
-          "src_ip": ip_s,
         }
-        if p >= 1 && p <= 65535 { ev.src_port = p }
+        if is_ip {
+          ev.src_ip = ip_s
+          if p >= 1 && p <= 65535 { ev.src_port = p }
+        }
         . = ev
       }
     } else if pam_open_err == null {
@@ -269,7 +289,7 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
         "user": u,
         "result": "session_close",
       }
-    } else if match(msg, r'^(?:Connection from |Accepted key |Postponed publickey for |User child is on pid |Received disconnect from |Disconnected from |Connection closed by (?:user \S+ |\S+ )?.*port \d+|Connection closed by (?:\S+ )?port \d+|Connection reset by |Closing connection to |Transferred: |srclimit_penalise:|Server listening on |Starting session:|Close session:|Banner exchange:|banner exchange:|Did not receive identification string|kex_exchange_identification:|Timeout before authentication|pam_env\()') {
+    } else if match(msg, r'^(?:Connection from |Accepted key |Postponed publickey for |User child is on pid |Received disconnect from |Disconnected from |Connection closed by (?:user \S+ |\S+ )?.*port \d+|Connection reset by |Closing connection to |Transferred: |srclimit_penalise:|drop connection #\d+ from |WARNING: connection from |Unable to negotiate with |Server listening on |Starting session:|Close session:|Banner exchange:|banner exchange:|Did not receive identification string|(?:error:\s+)?kex_exchange_identification:|Timeout before authentication|pam_env\()') {
       . = {
         "_auth_kind": "expected_drop",
         "_metric_source": source_label,
@@ -283,14 +303,16 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
   } else if is_sudo {
     # Verify sudo sender provenance (R4-1):
     #   - Pinned _EXE (`OBS_SUDO_EXE` or `/run/wrappers/bin/sudo`): verified (`sender_verified` absent)
-    #   - Missing _EXE with `_TRANSPORT == "syslog"` and `SYSLOG_FACILITY == "10"`:
-    #     fast-exit race -> parse strictly and emit `sender_verified: false`
+    #   - Missing _EXE (fast-exit race) or shell _EXE (`exec sudo` inheriting a
+    #     stale systemd-journald pre-execve client_context cache) with
+    #     `_TRANSPORT == "syslog"` and `SYSLOG_FACILITY == "10"`:
+    #     parse strictly and emit `sender_verified: false`
     #   - Any other line claiming SYSLOG_IDENTIFIER == "sudo" (e.g. `logger -t sudo`
     #     with non-sudo _EXE or wrong transport/facility): rejected into lines_rejected.
     pinned_sudo = get_env_var("OBS_SUDO_EXE") ?? ""
     exe_s = string(._EXE) ?? ""
     sudo_exe_ok = (pinned_sudo != "" && exe_s == pinned_sudo) || exe_s == "/run/wrappers/bin/sudo" || (pinned_sudo == "" && match(exe_s, r'^/nix/store/[^/\s]+-sudo-[^/\s]+/bin/sudo$'))
-    sudo_unproven = !sudo_exe_ok && exe_s == "" && (string(._TRANSPORT) ?? "") == "syslog" && (string(.SYSLOG_FACILITY) ?? "") == "10"
+    sudo_unproven = !sudo_exe_ok && (exe_s == "" || match(exe_s, r'/(?:ba|da|z|a|k)?sh$')) && (string(._TRANSPORT) ?? "") == "syslog" && (string(.SYSLOG_FACILITY) ?? "") == "10"
 
     if !sudo_exe_ok && !sudo_unproven {
       . = {
