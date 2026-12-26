@@ -145,6 +145,11 @@
         # coscene-nix-nixos (cos-stex-svc) import it.
         osf-obs-site = import ./modules/obs-site.nix;
 
+        # Fleet observability log shipper & dedicated proxy journal namespace
+        # (osf.obs.shipper, osf.obs.proxyJournal). Opt-in, NOT part of `default`.
+        osf-obs-shipper = import ./modules/obs/shipper.nix;
+        osf-obs-proxy-journal = import ./modules/obs/proxy-journal.nix;
+
         # Default: member-base + agent NixOS modules (ucc, paseo).
         default = import ./modules/_all-nixos.nix {
           tmuxSrc = inputs.tmux-src;

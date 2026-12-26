@@ -1,0 +1,123 @@
+# Finalize a reduced (or post-U17 structured) proxy connection into a strict
+# allowlisted `conn` event matching modules/obs/contract.md § 3, § 4.1, § 5.
+#
+# Lone `router: found process path` groups (from DNS packets or stray packets
+# with neither inbound nor outbound connection lines) are dropped cleanly with
+# `_drop_event = true`.
+
+is_structured = (string(.conn_origin) ?? "") == "structured"
+has_in = bool(._has_in) ?? false
+has_out = bool(._has_out) ?? false
+has_proc = bool(._has_proc) ?? false
+
+if !is_structured && !has_in && !has_out {
+  . = { "_drop_event": true }
+} else {
+  host_v = string(.host) ?? "unknown"
+  class_v = string(.class) ?? "desk"
+  boot_id = string(.boot_id) ?? "00000000-0000-4000-8000-000000000000"
+  conn_id = string(.conn_id) ?? ""
+  time_utc = string(._time) ?? ""
+  open_ts_us = string(._open_ts_us) ?? ""
+
+  dst_ip = string(.dst_ip) ?? ""
+  dst_name_raw = string(.dst_name) ?? ""
+  dns_dst_name = string(._dns_dst_name) ?? ""
+  dst_port = int(.dst_port) ?? 0
+
+  # Resolve dst_name and dst_name_source (contract § 4.1, § 5.2).
+  dst_name = ""
+  dst_name_source = "none"
+  if dst_name_raw != "" && match(dst_name_raw, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+    dst_name = dst_name_raw
+    dst_name_source = if (string(.dst_name_source) ?? "") == "dns" { "dns" } else { "sniff" }
+  } else if dns_dst_name != "" && match(dns_dst_name, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+    dst_name = dns_dst_name
+    dst_name_source = "dns"
+  }
+
+  # Must have valid conn_id, timestamp, port, and at least one of dst_ip or dst_name.
+  # A real inbound/outbound/structured connection missing destination fields is
+  # surfaced as rejected (never silently dropped; review F23b / P1 #4).
+  if conn_id == "" || time_utc == "" || open_ts_us == "" || dst_port < 1 || dst_port > 65535 || (dst_ip == "" && dst_name == "") {
+    . = {
+      "_conn_rejected": true,
+      "_metric_source": "internal:conn_finalize",
+    }
+  } else {
+    inbound = string(.inbound) ?? ""
+    outbound = string(.outbound) ?? ""
+    if inbound == "" { inbound = "unknown" }
+    if outbound == "" { outbound = "unknown" }
+
+    partial = if is_structured {
+      bool(.partial) ?? false
+    } else {
+      (!has_in) || (!has_out) || (inbound == "tun-in" && !has_proc)
+    }
+
+    canonical = "v1|conn|" + host_v + "|" + boot_id + "|" + conn_id + "|" + open_ts_us
+    event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
+
+    prof_v = string(.profile) ?? ""
+    if prof_v != "" && !match(prof_v, r'^[a-zA-Z0-9._-]+$') { prof_v = "" }
+    actor_label = if prof_v != "" {
+      prof_v
+    } else if (string(.inbound_user) ?? "") != "" {
+      string!(.inbound_user)
+    } else if (string(.os_user) ?? "") != "" {
+      string!(.os_user)
+    } else {
+      inbound
+    }
+    dst_label = if dst_name != "" { dst_name } else { dst_ip }
+    pid_suffix = if (int(.pid) ?? 0) > 0 { " pid=" + to_string(int!(.pid)) } else { "" }
+    msg = "conn " + actor_label + pid_suffix + " -> " + dst_label + ":" + to_string(dst_port) + " via " + outbound
+    if partial {
+      msg = msg + " [partial]"
+    }
+
+    conn_origin = if is_structured { "structured" } else { "reduced" }
+
+    # Build fresh allowlisted object (contract § 3 & § 4.1).
+    out = {
+      "schema_v": 1,
+      "_time": time_utc,
+      "_msg": slice!(msg, 0, 512),
+      "event_id": event_id,
+      "host": host_v,
+      "class": class_v,
+      "stream": "conn",
+      "boot_id": boot_id,
+      "conn_id": conn_id,
+      "conn_origin": conn_origin,
+      "inbound": inbound,
+      "outbound": outbound,
+      "dst_port": dst_port,
+      "dst_name_source": dst_name_source,
+      "partial": partial,
+    }
+
+    if dst_ip != "" { out.dst_ip = dst_ip }
+    if dst_name != "" { out.dst_name = dst_name }
+    raw_pp = strip_whitespace(string(.process_path) ?? "")
+    if raw_pp != "" {
+      pp_toks = split(raw_pp, r'\s+', limit: 2)
+      clean_pp = string(pp_toks[0]) ?? ""
+      if starts_with(clean_pp, "/") && !match(clean_pp, r'[\s\x00-\x1f]') {
+        out.process_path = clean_pp
+      }
+    }
+    if (string(.os_user) ?? "") != "" { out.os_user = string!(.os_user) }
+    if (int(.pid) ?? 0) > 0 { out.pid = int!(.pid) }
+    if (string(.cgroup) ?? "") != "" { out.cgroup = string!(.cgroup) }
+    if prof_v != "" { out.profile = prof_v }
+    if (string(.inbound_user) ?? "") != "" { out.inbound_user = string!(.inbound_user) }
+    if (string(.src_ip) ?? "") != "" { out.src_ip = string!(.src_ip) }
+    if (int(.src_port) ?? 0) >= 1 && (int(.src_port) ?? 0) <= 65535 { out.src_port = int!(.src_port) }
+    if (string(.outer_conn_id) ?? "") != "" { out.outer_conn_id = string!(.outer_conn_id) }
+    if (int(.local_port) ?? 0) >= 1 && (int(.local_port) ?? 0) <= 65535 { out.local_port = int!(.local_port) }
+
+    . = out
+  }
+}

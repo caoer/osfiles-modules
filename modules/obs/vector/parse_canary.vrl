@@ -1,0 +1,59 @@
+# Parse JSON canary lines emitted by `obs-canary.service` into strict
+# allowlisted `canary` events (modules/obs/contract.md § 4.14).
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "desk"
+env_boot_id = downcase(get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000")
+
+raw_line = strip_whitespace(string(.message) ?? "")
+doc, jerr = parse_json(raw_line)
+
+if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "canary" {
+  . = {
+    "_canary_kind": "rejected",
+    "_metric_source": "journald:canary",
+  }
+} else {
+  cid = string(doc.canary_id) ?? ""
+  thost = downcase(string(doc.target_host) ?? "")
+  tport = int(doc.target_port) ?? 0
+  dial_ok = bool(doc.dial_ok) ?? false
+  event_id = string(doc.event_id) ?? ""
+  time_utc = string(doc._time) ?? ""
+  raw_boot = downcase(string(doc.boot_id) ?? "")
+  boot_id = if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+    raw_boot
+  } else {
+    env_boot_id
+  }
+
+  ok = cid != "" &&
+       match(thost, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') &&
+       tport >= 1 && tport <= 65535 &&
+       match(event_id, r'^v1:[0-9a-f]{24}$') &&
+       match(time_utc, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$')
+
+  if !ok {
+    . = {
+      "_canary_kind": "rejected",
+      "_metric_source": "journald:canary",
+    }
+  } else {
+    msg = "canary " + cid + " -> " + thost + ":" + to_string(tport) + " ok=" + to_string(dial_ok)
+    . = {
+      "_canary_kind": "emit",
+      "schema_v": 1,
+      "_time": time_utc,
+      "_msg": slice!(msg, 0, 512),
+      "event_id": event_id,
+      "host": host_cfg,
+      "class": class_cfg,
+      "stream": "canary",
+      "boot_id": boot_id,
+      "canary_id": cid,
+      "target_host": thost,
+      "target_port": tport,
+      "dial_ok": dial_ok,
+    }
+  }
+}

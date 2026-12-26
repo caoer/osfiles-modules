@@ -1,0 +1,515 @@
+# Parse pre-U17 sing-box / sing-box-ucc-ucc journald lines for the `conn` stream
+# and the shipper DNS join cache (modules/obs/contract.md § 4.1, § 5; R2-27, R2-33).
+#
+# Output classification (`._proxy_kind`):
+#   "conn_line"     -> feed into dns_cache -> reduce -> finalize_conn
+#   "dns_answer"    -> feed into dns_cache (updates LRU, then dropped; counted as parsed + dropped_expected)
+#   "expected_drop" -> known non-conn sing-box lines (counted as parsed + dropped_expected)
+#   "rejected"      -> unknown or mutated log format (counted as rejected in hb, never silent)
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "desk"
+env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
+source_label = get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc"
+
+# Normalize _BOOT_ID (systemd 32-hex without hyphens -> lowercase dashed UUID).
+raw_boot = downcase(string(._BOOT_ID) ?? "")
+boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
+  slice!(raw_boot, 0, 8) + "-" + slice!(raw_boot, 8, 12) + "-" + slice!(raw_boot, 12, 16) + "-" + slice!(raw_boot, 16, 20) + "-" + slice!(raw_boot, 20, 32)
+} else if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+  raw_boot
+} else {
+  downcase(env_boot_id)
+}
+
+# Derive UTC timestamp strictly from journald __REALTIME_TIMESTAMP (contract § 2.4).
+rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+rt_us, rt_err = parse_int(rt_us_str)
+if rt_err != null || rt_us <= 0 {
+  . = {
+    "_proxy_kind": "rejected",
+    "_metric_source": source_label,
+  }
+} else {
+  ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
+  time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+  ts_secs = to_int(rt_us / 1000000)
+
+  raw_msg = string(.message) ?? ""
+  clean_msg = strip_whitespace(strip_ansi_escape_codes(raw_msg))
+
+  # Routine sing-box-ucc-ucc wrapper & lifecycle startup/restart lines (strictly anchored end-to-end).
+  if (starts_with(clean_msg, "sing-box-ucc-ucc:") || starts_with(clean_msg, "ucc-agy-pid-reaper:")) &&
+     match(clean_msg, r'^(?:sing-box-ucc-ucc:\s+(?:fetching config from API \(preset=[a-zA-Z0-9._-]+\)|fetched earlier this boot — starting on the stored config|tun exclude addrs=[0-9a-fA-F.:/, ]+|rendered — \d+ profile route\(s\), uid=\d+|starting on [0-9a-f]+|redirect-port guard installed — tcp/\d+ drops non-redirected inbound|exits and DNS detoured through lan-proxy \([0-9a-fA-F.:]+:\d+ dialled at [0-9a-fA-F.:]+\), TUN IPv4 only)|ucc-agy-pid-reaper:\s+skipped \(service_result=success job_type=(?:restart|start|reload) unit=[a-zA-Z0-9_.@-]+\))$') {
+    . = {
+      "_proxy_kind": "expected_drop",
+      "_metric_source": source_label,
+    }
+  } else {
+    # Strip optional sing-box timestamp + level prefix:
+    # e.g. "-0500 2026-12-25 15:21:12 INFO ...", "2026-12-25 15:21:12 INFO ...",
+    # "INFO[0001] ...", or "INFO ..."
+    hdr, hdr_err = parse_regex(
+      clean_msg,
+      r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?P<level>TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?P<body>.+)$'
+    )
+
+    if hdr_err != null {
+      . = {
+        "_proxy_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    } else {
+      level = string!(hdr.level)
+      body = string!(hdr.body)
+
+      # Check for optional connection ID prefix: "[<conn_id> <elapsed>] <rest>"
+      has_cid = false
+      conn_id = ""
+      rest = body
+      if starts_with(body, "[") {
+        cm, cm_err = parse_regex(body, r'^\[(?P<conn_id>\d+)\s+[^\]]+\]\s+(?P<rest>.+)$')
+        if cm_err == null {
+          has_cid = true
+          conn_id = string!(cm.conn_id)
+          rest = string!(cm.rest)
+        }
+      }
+
+      is_info = level == "TRACE" || level == "DEBUG" || level == "INFO"
+
+      if level == "FATAL" || level == "PANIC" {
+        # Never silently drop FATAL or PANIC lines.
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else if level == "WARN" {
+        # Only drop the known TUN `stack` deprecation notice on WARN.
+        if !has_cid && match(rest, r'^`stack` option in TUN is deprecated in sing-box\b') {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        }
+      } else if level == "ERROR" {
+        # Allow ERROR only for routine per-connection dial/close errors.
+        if has_cid && (starts_with(rest, "connection:") || starts_with(rest, "inbound/")) &&
+           match(rest, r'^(?:connection:\s+(?:open (?:packet )?connection to|listen packet connection|connection (?:upload|download) (?:finished|closed|handshake)|packet (?:upload|download) (?:finished|closed))|inbound/[^\[]+\[[^\]]+\]:\s+connection closed:)') {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        }
+      } else if !is_info {
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else if starts_with(rest, "dns:") {
+        # TRACE / DEBUG / INFO — 1. DNS answers & non-A/AAAA records
+        dns_a, dns_a_err = parse_regex(
+          rest,
+          r'^dns:\s+(?:exchanged|cached)\s+(?:A|AAAA)\s+(?P<fqdn>[^\s]+?)\.?\s+(?P<ttl>\d+)\s+IN\s+(?:A|AAAA)\s+(?P<ip>[^\s]+)$'
+        )
+        if dns_a_err == null {
+          fqdn = downcase(string!(dns_a.fqdn))
+          ip_str = string!(dns_a.ip)
+          ttl_raw = parse_int(dns_a.ttl) ?? 300
+          ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+          valid_fqdn = match(fqdn, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') && !match(fqdn, r'\.\d+$')
+          valid_ip = is_ipv4(ip_str) || is_ipv6(ip_str)
+          if valid_fqdn && valid_ip {
+            . = {
+              "_proxy_kind": "dns_answer",
+              "_metric_source": source_label,
+              "_dns_ip": ip_str,
+              "_dns_fqdn": fqdn,
+              "_dns_ttl": ttl_clamped,
+              "_dns_ts_s": ts_secs,
+            }
+          } else {
+            . = {
+              "_proxy_kind": "expected_drop",
+              "_metric_source": source_label,
+            }
+          }
+        } else if match(rest, r'^dns:\s+(?:exchanged|cached)\s+(?:OPT|CNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY)\b') {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        }
+      } else if starts_with(rest, "inbound/") {
+        # 2. Inbound DNS, UoT handshake, ShadowTLS :0 placeholder, close, or lifecycle lines
+        if match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:\[[^\]]+\]\s+)?inbound (?:redirect )?DNS (?:packet )?(?:connection )?from\s+') ||
+           match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:\[[^\]]+\]\s+)?inbound (?:legacy )?UoT\b') ||
+           match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:\[[^\]]+\]\s+)?inbound connection to :0$') ||
+           match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+connection closed:') ||
+           (!has_cid && match(rest, r'^inbound/[^\[]+\[[^\]]+\]:\s+(?:started at|tcp server started at|udp server started at)\b')) {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else if has_cid && contains(rest, "connection from ") {
+          in_from, in_from_err = parse_regex(
+            rest,
+            r'^inbound/[^\[]+\[(?P<inbound>[^\]]+)\]:\s+(?:\[(?P<user>[^\]]+)\]\s+)?inbound (?:redirect |packet )?connection from (?P<src>\S+)$'
+          )
+          if in_from_err == null {
+            inbound_tag = string!(in_from.inbound)
+            ev = {
+              "_proxy_kind": "conn_line",
+              "_metric_source": source_label,
+              "host": host_cfg,
+              "class": class_cfg,
+              "boot_id": boot_id,
+              "conn_id": conn_id,
+              "_time": time_utc,
+              "_open_ts_us": rt_us_str,
+              "_ts_s": ts_secs,
+              "inbound": inbound_tag,
+              "_has_in": true,
+            }
+            if is_string(in_from.user) && string!(in_from.user) != "" {
+              ev.inbound_user = string!(in_from.user)
+            }
+            # Omit src_ip/src_port on client tun-in per contract § 4.1.
+            if inbound_tag != "tun-in" {
+              src_str = string!(in_from.src)
+              if starts_with(src_str, "[") {
+                s6, s6_err = parse_regex(src_str, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                if s6_err == null {
+                  ip_v = string!(s6.ip)
+                  p = parse_int(s6.port) ?? 0
+                  if is_ipv6(ip_v) && p >= 1 && p <= 65535 {
+                    ev.src_ip = ip_v
+                    ev.src_port = p
+                  }
+                }
+              } else {
+                s4, s4_err = parse_regex(src_str, r'^(?P<ip>[^:\s]+):(?P<port>\d+)$')
+                if s4_err == null {
+                  ip_v = string!(s4.ip)
+                  p = parse_int(s4.port) ?? 0
+                  if is_ipv4(ip_v) && p >= 1 && p <= 65535 {
+                    ev.src_ip = ip_v
+                    ev.src_port = p
+                  }
+                }
+              }
+            }
+            . = ev
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        } else if has_cid && contains(rest, "connection to ") {
+          in_to, in_to_err = parse_regex(
+            rest,
+            r'^inbound/[^\[]+\[(?P<inbound>[^\]]+)\]:\s+(?:\[(?P<user>[^\]]+)\]\s+)?inbound (?:multiplex\s+)?(?:packet )?connection to (?P<dest>\S+)$'
+          )
+          if in_to_err == null {
+            dest_str = string!(in_to.dest)
+            ev = {
+              "_proxy_kind": "conn_line",
+              "_metric_source": source_label,
+              "host": host_cfg,
+              "class": class_cfg,
+              "boot_id": boot_id,
+              "conn_id": conn_id,
+              "_time": time_utc,
+              "_open_ts_us": rt_us_str,
+              "_ts_s": ts_secs,
+              "inbound": string!(in_to.inbound),
+              "_has_in": true,
+            }
+            if is_string(in_to.user) && string!(in_to.user) != "" {
+              ev.inbound_user = string!(in_to.user)
+            }
+            dest_ok = false
+            if starts_with(dest_str, "[") {
+              d6, d6_err = parse_regex(dest_str, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+              if d6_err == null {
+                ip_v = string!(d6.ip)
+                p = parse_int(d6.port) ?? 0
+                if is_ipv6(ip_v) && p >= 1 && p <= 65535 {
+                  ev.dst_ip = ip_v
+                  ev.dst_port = p
+                  dest_ok = true
+                }
+              }
+            } else {
+              hp, hp_err = parse_regex(dest_str, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
+              if hp_err == null {
+                h = string!(hp.host)
+                p = parse_int(hp.port) ?? 0
+                if p >= 1 && p <= 65535 {
+                  if is_ipv4(h) {
+                    ev.dst_ip = h
+                    ev.dst_port = p
+                    dest_ok = true
+                  } else {
+                    dh = downcase(replace(h, r'\.$', ""))
+                    if !match(dh, r'\.\d+$') && match(dh, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+                      ev.dst_name = dh
+                      ev.dst_name_source = "sniff"
+                      ev.dst_port = p
+                      dest_ok = true
+                    }
+                  }
+                }
+              }
+            }
+            if dest_ok {
+              . = ev
+            } else {
+              . = {
+                "_proxy_kind": "rejected",
+                "_metric_source": source_label,
+              }
+            }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        } else {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        }
+      } else if starts_with(rest, "outbound/") {
+        # 3. Outbound connection lines (un-keyed mux dial vs keyed connection open)
+        if !has_cid {
+          if match(rest, r'^outbound/[^\[]+\[[^\]]+\]:\s+outbound\s+(?:multiplex\s+|UoT\s+(?:connect\s+)?)?(?:packet\s+)?connection\b') {
+            . = {
+              "_proxy_kind": "expected_drop",
+              "_metric_source": source_label,
+            }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        } else {
+          out_m, out_err = parse_regex(
+            rest,
+            r'^outbound/[^\[]+\[(?P<outbound>[^\]]+)\]:\s+outbound\s+(?:multiplex\s+|UoT\s+(?:connect\s+)?)?(?:(?P<pkt>packet\s+)?)connection(?:\s+to\s+(?P<dest>\S+))?$'
+          )
+          if out_err == null {
+            ev = {
+              "_proxy_kind": "conn_line",
+              "_metric_source": source_label,
+              "host": host_cfg,
+              "class": class_cfg,
+              "boot_id": boot_id,
+              "conn_id": conn_id,
+              "_time": time_utc,
+              "_open_ts_us": rt_us_str,
+              "_ts_s": ts_secs,
+              "outbound": string!(out_m.outbound),
+              "_has_out": true,
+              "_is_out": true,
+            }
+            dest_ok = true
+            if is_string(out_m.dest) && string!(out_m.dest) != "" {
+              dest_str = string!(out_m.dest)
+              dest_ok = false
+              if starts_with(dest_str, "[") {
+                d6, d6_err = parse_regex(dest_str, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                if d6_err == null {
+                  ip_v = string!(d6.ip)
+                  p = parse_int(d6.port) ?? 0
+                  if is_ipv6(ip_v) && p >= 1 && p <= 65535 {
+                    ev.dst_ip = ip_v
+                    ev.dst_port = p
+                    dest_ok = true
+                  }
+                }
+              } else {
+                hp, hp_err = parse_regex(dest_str, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
+                if hp_err == null {
+                  h = string!(hp.host)
+                  p = parse_int(hp.port) ?? 0
+                  if p >= 1 && p <= 65535 {
+                    if is_ipv4(h) {
+                      ev.dst_ip = h
+                      ev.dst_port = p
+                      dest_ok = true
+                    } else {
+                      dh = downcase(replace(h, r'\.$', ""))
+                      if !match(dh, r'\.\d+$') && match(dh, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+                        ev.dst_name = dh
+                        ev.dst_name_source = "sniff"
+                        ev.dst_port = p
+                        dest_ok = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if dest_ok {
+              . = ev
+            } else {
+              . = {
+                "_proxy_kind": "rejected",
+                "_metric_source": source_label,
+              }
+            }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        }
+      } else if starts_with(rest, "router:") {
+        # 4. Router process-path / user lookup & benign diagnostic lines
+        if !has_cid {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        } else if match(rest, r'^router:\s+(?:found fakeip domain:|found reserve mapped domain:|found neighbor|found user id:|found package name:|pre-match:\s+forward\b|failed to search process:)') {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else if contains(rest, "found process path:") {
+          proc_m, proc_err = parse_regex(
+            rest,
+            r'^router:\s+found process path:\s+(?P<path>[^\s,]+(?:\s+\(deleted\))?),\s+user:\s+(?P<user>[a-zA-Z0-9._-]+)$'
+          )
+          if proc_err == null {
+            ppath = strip_whitespace(string!(proc_m.path))
+            ev = {
+              "_proxy_kind": "conn_line",
+              "_metric_source": source_label,
+              "host": host_cfg,
+              "class": class_cfg,
+              "boot_id": boot_id,
+              "conn_id": conn_id,
+              "_time": time_utc,
+              "_open_ts_us": rt_us_str,
+              "_ts_s": ts_secs,
+              "process_path": ppath,
+              "os_user": string!(proc_m.user),
+              "_has_proc": true,
+            }
+            pm, pm_err = parse_regex(ppath, r'/profiles/(?P<profile>[^/\s]+)/')
+            if pm_err == null && is_string(pm.profile) && match(string!(pm.profile), r'^[a-zA-Z0-9._-]+$') {
+              ev.profile = string!(pm.profile)
+            }
+            . = ev
+          } else {
+            proc_uid_m, proc_uid_err = parse_regex(
+              rest,
+              r'^router:\s+found process path:\s+(?P<path>[^\s,]+(?:\s+\(deleted\))?)(?:,\s+user id:\s+\d+)?$'
+            )
+            if proc_uid_err == null {
+              ppath = strip_whitespace(string!(proc_uid_m.path))
+              ev = {
+                "_proxy_kind": "conn_line",
+                "_metric_source": source_label,
+                "host": host_cfg,
+                "class": class_cfg,
+                "boot_id": boot_id,
+                "conn_id": conn_id,
+                "_time": time_utc,
+                "_open_ts_us": rt_us_str,
+                "_ts_s": ts_secs,
+                "process_path": ppath,
+                "_has_proc": true,
+              }
+              pm, pm_err = parse_regex(ppath, r'/profiles/(?P<profile>[^/\s]+)/')
+              if pm_err == null && is_string(pm.profile) && match(string!(pm.profile), r'^[a-zA-Z0-9._-]+$') {
+                ev.profile = string!(pm.profile)
+              }
+              . = ev
+            } else {
+              . = {
+                "_proxy_kind": "rejected",
+                "_metric_source": source_label,
+              }
+            }
+          }
+        } else if contains(rest, "found user:") {
+          puser_m, puser_err = parse_regex(
+            rest,
+            r'^router:\s+found user:\s+(?P<user>[a-zA-Z0-9._-]+)$'
+          )
+          if puser_err == null {
+            . = {
+              "_proxy_kind": "conn_line",
+              "_metric_source": source_label,
+              "host": host_cfg,
+              "class": class_cfg,
+              "boot_id": boot_id,
+              "conn_id": conn_id,
+              "_time": time_utc,
+              "_open_ts_us": rt_us_str,
+              "_ts_s": ts_secs,
+              "os_user": string!(puser_m.user),
+            }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        } else {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        }
+      } else if starts_with(rest, "connection:") {
+        # 5. Benign keyed connection finish/close diagnostic lines
+        if has_cid && match(rest, r'^connection:\s+(?:connection (?:upload|download) (?:finished|closed|handshake)|packet (?:upload|download) (?:finished|closed))') {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else {
+          . = {
+            "_proxy_kind": "rejected",
+            "_metric_source": source_label,
+          }
+        }
+      } else if !has_cid && match(rest, r'^(?:sing-box (?:pre-)?started\b|network:\s+updated\b|clash-api:\s+(?:downloading external ui\b|restful api listening at\s+))') {
+        # 6. Un-keyed daemon lifecycle lines
+        . = {
+          "_proxy_kind": "expected_drop",
+          "_metric_source": source_label,
+        }
+      } else {
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      }
+    }
+  }
+}

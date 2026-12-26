@@ -1,0 +1,293 @@
+# Parse JSON heartbeat lines emitted by `obs-hb-emit` (`sources.hb_exec`)
+# into strict allowlisted `hb` events (modules/obs/contract.md § 4.13, § 6).
+#
+# A field the heartbeat cannot parse is left out and named in `unparsed_fields`,
+# never dropping the heartbeat with it. Only an unparseable JSON envelope
+# (not JSON, wrong stream, or missing core identity fields) routes to rejected.
+
+raw_line = strip_whitespace(string(.message) ?? "")
+doc, jerr = parse_json(raw_line)
+
+if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
+  . = {
+    "_hb_kind": "rejected",
+    "_metric_source": "internal:hb",
+  }
+} else {
+  ts_re = r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$'
+
+  time_v, time_err = string(doc._time)
+  eid_v, eid_err = string(doc.event_id)
+  host_v, host_err = string(doc.host)
+  class_v, class_err = string(doc.class)
+  boot_v, boot_err = string(doc.boot_id)
+  interval_v, interval_err = int(doc.interval_s)
+
+  env_ok = time_err == null && match(time_v, ts_re) &&
+           eid_err == null && eid_v != "" &&
+           host_err == null && host_v != "" &&
+           class_err == null && class_v != "" &&
+           boot_err == null && boot_v != "" &&
+           interval_err == null && interval_v > 0
+
+  if !env_ok {
+    . = {
+      "_hb_kind": "rejected",
+      "_metric_source": "internal:hb",
+    }
+  } else {
+    unparsed = []
+
+    msg_raw, msg_err = string(doc._msg)
+    if msg_err != null || msg_raw == "" {
+      msg_raw = "hb " + host_v
+      unparsed = push(unparsed, "_msg")
+    }
+    msg_v = truncate(msg_raw, 512)
+    if length(msg_v) > 512 {
+      msg_v = truncate(msg_v, 128)
+    }
+
+    offset_is_num = is_integer(doc.clock_offset_ms) || is_float(doc.clock_offset_ms)
+    offset_v, offset_err = to_float(doc.clock_offset_ms)
+    if !offset_is_num || offset_err != null {
+      offset_v = 0.0
+      unparsed = push(unparsed, "clock_offset_ms")
+    }
+
+    synced_v, synced_err = bool(doc.clock_synced)
+    if synced_err != null {
+      synced_v = false
+      unparsed = push(unparsed, "clock_synced")
+    }
+
+    has_cu = exists(doc.counters_unread)
+    counters_unread = false
+    if has_cu {
+      cu_v, cu_err = bool(doc.counters_unread)
+      if cu_err != null {
+        counters_unread = true
+        unparsed = push(unparsed, "counters_unread")
+      } else {
+        counters_unread = cu_v
+      }
+    }
+
+    has_ce = exists(doc.canary_expected)
+    ce_emit = false
+    ce_val = true
+    if has_ce {
+      ce_v, ce_err = bool(doc.canary_expected)
+      if ce_err != null {
+        unparsed = push(unparsed, "canary_expected")
+      } else {
+        ce_emit = true
+        ce_val = ce_v
+      }
+    }
+
+    ao_emit = false
+    ao_val = ""
+    if exists(doc.audit_oldest) {
+      ao_v, ao_err = string(doc.audit_oldest)
+      if ao_err == null && match(ao_v, ts_re) {
+        ao_emit = true
+        ao_val = ao_v
+      } else {
+        unparsed = push(unparsed, "audit_oldest")
+      }
+    }
+
+    clean_journals = []
+    if exists(doc.journals) {
+      j_arr, j_err = array(doc.journals)
+      if j_err != null {
+        unparsed = push(unparsed, "journals")
+      } else {
+        j_bad = false
+        for_each(j_arr) -> |_i, item| {
+          if !is_object(item) {
+            j_bad = true
+          } else {
+            j_name, en = string(item.journal)
+            if en != null || j_name == "" {
+              j_bad = true
+            } else {
+              j_oldest = null
+              if !is_null(item.oldest) {
+                ov, oe = string(item.oldest)
+                if oe == null && match(ov, ts_re) {
+                  j_oldest = ov
+                } else {
+                  j_bad = true
+                }
+              }
+
+              j_cursor = null
+              if !is_null(item.cursor) {
+                cv, ce = string(item.cursor)
+                if ce == null && match(cv, ts_re) {
+                  j_cursor = cv
+                } else {
+                  j_bad = true
+                }
+              }
+
+              j_start = null
+              if !is_null(item.start) {
+                sv, se = string(item.start)
+                if se == null && match(sv, ts_re) {
+                  j_start = sv
+                } else {
+                  j_bad = true
+                }
+              }
+
+              clean_journals = push(clean_journals, {
+                "journal": j_name,
+                "oldest": j_oldest,
+                "cursor": j_cursor,
+                "start": j_start,
+              })
+            }
+          }
+        }
+        if j_bad {
+          unparsed = push(unparsed, "journals")
+        }
+      }
+    }
+
+    clean_inputs = []
+    buf_bytes_v = 0
+    buf_max_v = 0
+    discards_v = 0
+    has_js = false
+    js_v = 0
+
+    if !counters_unread {
+      counters_bad = false
+
+      inp_arr, inp_err = array(doc.inputs)
+      if inp_err != null {
+        counters_bad = true
+        unparsed = push(unparsed, "inputs")
+      } else {
+        inp_bad = false
+        for_each(inp_arr) -> |_i, item| {
+          if !is_object(item) {
+            inp_bad = true
+          } else {
+            src_v, es = string(item.source)
+            lr_v, elr = int(item.lines_read)
+            lp_v, elp = int(item.lines_parsed)
+            ld_v, eld = int(item.lines_dropped_expected)
+            lj_v, elj = int(item.lines_rejected)
+            if es != null || src_v == "" || elr != null || lr_v < 0 || elp != null || lp_v < 0 || eld != null || ld_v < 0 || elj != null || lj_v < 0 || lr_v != lp_v + lj_v || ld_v > lp_v {
+              inp_bad = true
+            } else {
+              clean_inputs = push(clean_inputs, {
+                "source": src_v,
+                "lines_read": lr_v,
+                "lines_parsed": lp_v,
+                "lines_dropped_expected": ld_v,
+                "lines_rejected": lj_v,
+              })
+            }
+          }
+        }
+        if inp_bad || length(clean_inputs) == 0 {
+          counters_bad = true
+          unparsed = push(unparsed, "inputs")
+        }
+      }
+
+      bb_v, bb_err = int(doc.buffer_bytes)
+      if bb_err != null || bb_v < 0 {
+        counters_bad = true
+        unparsed = push(unparsed, "buffer_bytes")
+      } else {
+        buf_bytes_v = bb_v
+      }
+
+      bm_v, bm_err = int(doc.buffer_max_bytes)
+      if bm_err != null || bm_v < 0 {
+        counters_bad = true
+        unparsed = push(unparsed, "buffer_max_bytes")
+      } else {
+        buf_max_v = bm_v
+      }
+
+      if bb_err == null && bm_err == null && buf_bytes_v > buf_max_v {
+        counters_bad = true
+        unparsed = push(unparsed, "buffer_bytes")
+      }
+
+      dc_v, dc_err = int(doc.discards)
+      if dc_err != null || dc_v < 0 {
+        counters_bad = true
+        unparsed = push(unparsed, "discards")
+      } else {
+        discards_v = dc_v
+      }
+
+      if exists(doc.journald_suppressed) {
+        js_parsed, js_err = int(doc.journald_suppressed)
+        if js_err != null || js_parsed < 0 {
+          counters_bad = true
+          unparsed = push(unparsed, "journald_suppressed")
+        } else {
+          has_js = true
+          js_v = js_parsed
+        }
+      }
+
+      if counters_bad {
+        counters_unread = true
+      }
+    }
+
+    out = {
+      "_hb_kind": "emit",
+      "schema_v": 1,
+      "_time": time_v,
+      "_msg": msg_v,
+      "event_id": eid_v,
+      "host": host_v,
+      "class": class_v,
+      "stream": "hb",
+      "boot_id": boot_v,
+      "interval_s": interval_v,
+      "ship_seqs": [],
+      "clock_offset_ms": offset_v,
+      "clock_synced": synced_v,
+    }
+
+    if counters_unread {
+      out.counters_unread = true
+    } else {
+      out.inputs = clean_inputs
+      out.buffer_bytes = buf_bytes_v
+      out.buffer_max_bytes = buf_max_v
+      out.discards = discards_v
+      if has_js {
+        out.journald_suppressed = js_v
+      }
+    }
+
+    if ce_emit {
+      out.canary_expected = ce_val
+    }
+    if ao_emit {
+      out.audit_oldest = ao_val
+    }
+    if length(clean_journals) > 0 {
+      out.journals = clean_journals
+    }
+    if length(unparsed) > 0 {
+      out.unparsed_fields = unique(unparsed)
+    }
+
+    . = out
+  }
+}

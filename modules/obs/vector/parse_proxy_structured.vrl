@@ -1,0 +1,162 @@
+# Parse post-U17 structured JSON proxy lines (`conn_origin = "structured"`).
+# Also accepts pre-U17 DNS lines to populate the shipper DNS join cache when
+# the structured line carries `dst_ip` without `dst_name` (R2-27, R2-28).
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "desk"
+env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
+source_label = get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc"
+
+raw_boot = downcase(string(._BOOT_ID) ?? "")
+boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
+  slice!(raw_boot, 0, 8) + "-" + slice!(raw_boot, 8, 12) + "-" + slice!(raw_boot, 12, 16) + "-" + slice!(raw_boot, 16, 20) + "-" + slice!(raw_boot, 20, 32)
+} else if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+  raw_boot
+} else {
+  downcase(env_boot_id)
+}
+
+rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+rt_us, rt_err = parse_int(rt_us_str)
+if rt_err != null || rt_us <= 0 {
+  . = {
+    "_proxy_kind": "rejected",
+    "_metric_source": source_label,
+  }
+} else {
+  ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
+  time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+  ts_secs = to_int(rt_us / 1000000)
+
+  raw_msg = strip_whitespace(strip_ansi_escape_codes(string(.message) ?? ""))
+
+  # Structured JSON line from U17 patched sing-box
+  if starts_with(raw_msg, "{") {
+    doc, jerr = parse_json(raw_msg)
+    if jerr != null || !is_object(doc) {
+      . = {
+        "_proxy_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    } else {
+      conn_id = string(doc.conn_id) ?? ""
+      inbound = string(doc.inbound) ?? ""
+      outbound = string(doc.outbound) ?? ""
+      dst_port = int(doc.dst_port) ?? 0
+      dst_ip = string(doc.dst_ip) ?? ""
+      dst_name = downcase(replace(string(doc.dst_name) ?? "", r'\.$', ""))
+      dst_name_ok = dst_name != "" && !match(dst_name, r'\.\d+$') && match(dst_name, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+      dst_ip_ok = dst_ip != "" && (is_ipv4(dst_ip) || is_ipv6(dst_ip))
+      bad_dst_name = dst_name != "" && !dst_name_ok
+      bad_dst_ip = dst_ip != "" && !dst_ip_ok
+      pr = string(doc.profile) ?? ""
+      bad_profile = (exists(doc.profile) && !is_string(doc.profile)) || (pr != "" && !match(pr, r'^[a-zA-Z0-9._-]+$'))
+
+      if !match(conn_id, r'^\d+$') || inbound == "" || outbound == "" || dst_port < 1 || dst_port > 65535 || (!dst_ip_ok && !dst_name_ok) || bad_dst_name || bad_dst_ip || bad_profile {
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        ev = {
+          "_proxy_kind": "structured_conn",
+          "_metric_source": source_label,
+          "host": host_cfg,
+          "class": class_cfg,
+          "boot_id": boot_id,
+          "conn_id": conn_id,
+          "_time": time_utc,
+          "_open_ts_us": rt_us_str,
+          "_ts_s": ts_secs,
+          "conn_origin": "structured",
+          "inbound": inbound,
+          "outbound": outbound,
+          "dst_port": dst_port,
+          "partial": bool(doc.partial) ?? false,
+        }
+        if dst_ip_ok { ev.dst_ip = dst_ip }
+        if dst_name_ok {
+          ev.dst_name = dst_name
+          src_kind = string(doc.dst_name_source) ?? "sniff"
+          ev.dst_name_source = if src_kind == "dns" { "dns" } else { "sniff" }
+        } else {
+          ev.dst_name_source = "none"
+        }
+        raw_pp = strip_whitespace(string(doc.process_path) ?? "")
+        if raw_pp != "" {
+          # Strip any command arguments after whitespace so argv never leaves the host (contract § 1, review F16).
+          pp_toks = split(raw_pp, r'\s+', limit: 2)
+          pp = string(pp_toks[0]) ?? ""
+          if starts_with(pp, "/") && !match(pp, r'[\s\x00-\x1f]') {
+            ev.process_path = pp
+            pm, pm_err = parse_regex(pp, r'/profiles/(?P<profile>[^/\s]+)/')
+            if pm_err == null && is_string(pm.profile) && match(string!(pm.profile), r'^[a-zA-Z0-9._-]+$') {
+              ev.profile = string!(pm.profile)
+            }
+          }
+        }
+        if pr != "" { ev.profile = pr }
+        ou = string(doc.os_user) ?? ""
+        if ou != "" { ev.os_user = ou }
+        pid_v = int(doc.pid) ?? 0
+        if pid_v > 0 { ev.pid = pid_v }
+        cg = string(doc.cgroup) ?? ""
+        if cg != "" { ev.cgroup = cg }
+        iu = string(doc.inbound_user) ?? ""
+        if iu != "" { ev.inbound_user = iu }
+        si = string(doc.src_ip) ?? ""
+        if si != "" && (is_ipv4(si) || is_ipv6(si)) {
+          ev.src_ip = si
+        }
+        sp = int(doc.src_port) ?? 0
+        if sp >= 1 && sp <= 65535 { ev.src_port = sp }
+        oc = string(doc.outer_conn_id) ?? ""
+        if match(oc, r'^\d+$') { ev.outer_conn_id = oc }
+        lp = int(doc.local_port) ?? 0
+        if lp >= 1 && lp <= 65535 { ev.local_port = lp }
+        . = ev
+      }
+    }
+  } else {
+    # Non-JSON line in structured mode: allow DNS answer lines for cache, reject unknown formats.
+    dns_a, dns_a_err = parse_regex(
+      raw_msg,
+      r'dns:\s+(?:exchanged|cached)\s+(?:A|AAAA)\s+(?P<fqdn>[^\s]+?)\.?\s+(?P<ttl>\d+)\s+IN\s+(?:A|AAAA)\s+(?P<ip>[^\s]+)$'
+    )
+    if dns_a_err == null {
+      fqdn = downcase(string!(dns_a.fqdn))
+      ip_str = string!(dns_a.ip)
+      ttl_raw = parse_int(dns_a.ttl) ?? 300
+      ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+      valid_fqdn = !match(fqdn, r'\.\d+$') && match(fqdn, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+      valid_ip = is_ipv4(ip_str) || is_ipv6(ip_str)
+      if valid_fqdn && valid_ip {
+        . = {
+          "_proxy_kind": "dns_answer",
+          "_metric_source": source_label,
+          "_dns_ip": ip_str,
+          "_dns_fqdn": fqdn,
+          "_dns_ttl": ttl_clamped,
+          "_dns_ts_s": ts_secs,
+        }
+      } else {
+        . = {
+          "_proxy_kind": "expected_drop",
+          "_metric_source": source_label,
+        }
+      }
+    } else if match(raw_msg, r'dns:\s+(?:exchanged|cached)\s+(?:OPT|CNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY)\b') ||
+              match(raw_msg, r'inbound DNS packet from\s+') ||
+              match(raw_msg, r'sing-box started\b') {
+      . = {
+        "_proxy_kind": "expected_drop",
+        "_metric_source": source_label,
+      }
+    } else {
+      . = {
+        "_proxy_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    }
+  }
+}

@@ -1,0 +1,181 @@
+# Parse hypervisor systemd lifecycle journal lines for guest units into strict
+# allowlisted `guest` events (modules/obs/contract.md § 4.11).
+#
+# Covered unit families (plan-detail.md § Sources per class):
+#   - `microvm@<guest>.service`
+#   - `ch-<guest>.service`
+#   - `spine-vm@<guest>.service`
+#   - `qemu-vm@<guest>.service`
+#   - `boxctl*.service` / `boxctl@*.service`
+#
+# systemd PID 1 emits unit lifecycle messages under `_SYSTEMD_UNIT=init.scope`
+# with the target unit in `.UNIT`; fallback to `._SYSTEMD_UNIT` for direct unit
+# fixtures.
+#
+# Output classification (`._guest_kind`):
+#   "emit"          -> valid `guest` lifecycle event (start / stop / fail / reload)
+#   "expected_drop" -> non-guest units or non-terminal/informational PID 1 notices
+#   "rejected"      -> matched guest unit with missing timestamp or unknown line
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "hypervisor"
+env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
+source_label = "journald:guest"
+
+unit_from_mgr = strip_whitespace(string(.UNIT) ?? "")
+unit_from_svc = strip_whitespace(string(._SYSTEMD_UNIT) ?? "")
+unit = if unit_from_mgr != "" { unit_from_mgr } else { unit_from_svc }
+
+# Match only guest lifecycle .service / .scope units (exclude .target/.slice/helper units).
+u_at, u_at_err = parse_regex(unit, r'^(?:microvm|spine-vm|qemu-vm|boxctl)@(?P<guest>[A-Za-z0-9._:@-]{1,128})\.(?:service|scope)$')
+u_ch, u_ch_err = parse_regex(unit, r'^ch-(?P<guest>[A-Za-z0-9._:@-]{1,128})\.(?:service|scope)$')
+u_bx, u_bx_err = parse_regex(unit, r'^boxctl(?:-(?P<guest>[A-Za-z0-9._:@-]{1,128}))?\.(?:service|scope)$')
+
+guest = if u_at_err == null {
+  string!(u_at.guest)
+} else if u_ch_err == null {
+  string!(u_ch.guest)
+} else if u_bx_err == null {
+  raw_bx = string(u_bx.guest) ?? ""
+  if raw_bx != "" { raw_bx } else { "boxctl" }
+} else {
+  ""
+}
+
+if guest == "" {
+  . = {
+    "_guest_kind": "expected_drop",
+    "_metric_source": source_label,
+  }
+} else {
+  raw_boot = downcase(string(._BOOT_ID) ?? "")
+  boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
+    slice!(raw_boot, 0, 8) + "-" + slice!(raw_boot, 8, 12) + "-" + slice!(raw_boot, 12, 16) + "-" + slice!(raw_boot, 16, 20) + "-" + slice!(raw_boot, 20, 32)
+  } else if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+    raw_boot
+  } else {
+    downcase(env_boot_id)
+  }
+
+  rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+  mono_us_str = string(.__MONOTONIC_TIMESTAMP) ?? ""
+  rt_us, rt_err = parse_int(rt_us_str)
+  if rt_err != null || rt_us <= 0 || mono_us_str == "" {
+    . = {
+      "_guest_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  } else {
+    msg = strip_whitespace(string(.message) ?? "")
+    msg_id = downcase(string(.MESSAGE_ID) ?? "")
+    exit_code_kind = downcase(string(.EXIT_CODE) ?? "")
+    exit_status_raw = strip_whitespace(string(.EXIT_STATUS) ?? "")
+
+    # Classify systemd PID 1 lifecycle transitions.
+    action = ""
+    is_expected_drop = false
+
+    # Terminal failure / non-zero / signal exit
+    fail_exited_m, fail_exited_err = parse_regex(
+      msg,
+      r'Main process exited,\s+code=exited,\s+status=(?P<code>[1-9]\d*)(?:/|\b)'
+    )
+    ok_exited_m, ok_exited_err = parse_regex(
+      msg,
+      r'Main process exited,\s+code=exited,\s+status=0(?:/|\b)'
+    )
+    # Clean SIGTERM stop emits `code=killed, status=15/TERM` followed by
+    # `Stopped ...` / `Deactivated successfully.` (or `Failed with result` on
+    # unexpected kill); drop the intermediate SIGTERM notice so clean stops do
+    # not emit false `fail` events (review F13).
+    sigterm_exit = match(msg, r'Main process exited,\s+code=killed,\s+status=15/TERM\b')
+    sig_exited = !sigterm_exit && match(msg, r'Main process exited,\s+code=(?:killed|dumped)\b')
+
+    if msg_id == "39f53479d3a045ac8e11786248231fbf" || match(msg, r'^Started\s+') {
+      action = "start"
+    } else if msg_id == "7b05ebc668384222baa8881179cfda54" || match(msg, r'^Reloaded\s+') {
+      action = "reload"
+    } else if msg_id == "be02cf6855d2428ba40df7e9d022f03d" ||
+              msg_id == "d9b373ed55a64feb8242e02dbe79a49c" ||
+              match(msg, r'^(?:Failed to start\s+|Dependency failed for\s+|\S+:\s+(?:Failed with result\b|Start request repeated too quickly\.|A process of this unit has been killed by the OOM killer\.|Triggered OOM killer))') ||
+              fail_exited_err == null ||
+              sig_exited {
+      action = "fail"
+    } else if msg_id == "9d1aaa27d60140bd96365438aad20286" || msg_id == "7ad2d189f7e94e70a38c781354912448" || match(msg, r'^(?:Stopped\s+|\S+:\s+Deactivated successfully\.)') || ok_exited_err == null {
+      action = "stop"
+    } else if sigterm_exit || includes([
+      "7d4958e842da4a758f6c1cdc7b36dcc5",
+      "de5b426a63be47a7b6ac3eaac82e2f6f",
+      "d34d037fff1847e6ae669a370e694725",
+      "ae8f7b866b0347b9af31fe1c80b127c0",
+      "5eb03494b6584870a536b337290809b3",
+      "b07a249cd024414a82dd00cd181378ff",
+    ], msg_id) || match(msg, r'^(?:Starting\s+|Stopping\s+|Reloading\s+|Skipped\s+|A start job for unit\s+|A stop job for unit\s+|Condition\S*\s+.*was not met|\S+:\s+(?:Consumed\s+|Scheduled restart job|Succeeded\.|Triggering OnFailure=|Control process exited|Watchdog timeout|Found left-over process|State \x27[^\x27]+\x27 timed out|Killing process\s+\d+|Processes still around after|Failed to set \x27[^\x27]+\x27 attribute|Got notification message|Current command vanished))') {
+      is_expected_drop = true
+    }
+
+    if is_expected_drop {
+      . = {
+        "_guest_kind": "expected_drop",
+        "_metric_source": source_label,
+      }
+    } else if action == "" {
+      . = {
+        "_guest_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    } else {
+      ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
+      time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+      canonical = "v1|guest|" + host_cfg + "|" + boot_id + "|" + rt_us_str + "|" + mono_us_str
+      event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
+
+      # Extract numeric exit_code only on stop/fail and never for signal kills.
+      exit_code = null
+      if (action == "stop" || action == "fail") && !sig_exited && exit_code_kind != "killed" && exit_code_kind != "dumped" {
+        if exit_status_raw != "" {
+          ec, ec_err = parse_int(exit_status_raw)
+          if ec_err == null && ec >= 0 {
+            exit_code = ec
+          }
+        }
+        if exit_code == null && fail_exited_err == null {
+          ec, ec_err = parse_int(string!(fail_exited_m.code))
+          if ec_err == null && ec >= 0 {
+            exit_code = ec
+          }
+        }
+        if exit_code == null && ok_exited_err == null {
+          exit_code = 0
+        }
+      }
+
+      summary_base = "guest " + action + " " + guest + " unit=" + unit
+      summary = if exit_code != null {
+        slice!(summary_base + " exit=" + to_string(exit_code), 0, 512)
+      } else {
+        slice!(summary_base, 0, 512)
+      }
+
+      ev = {
+        "_guest_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": summary,
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "guest",
+        "boot_id": boot_id,
+        "unit": unit,
+        "guest": guest,
+        "action": action,
+      }
+      if exit_code != null {
+        ev.exit_code = exit_code
+      }
+      . = ev
+    }
+  }
+}

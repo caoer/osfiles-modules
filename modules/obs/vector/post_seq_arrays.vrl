@@ -1,0 +1,41 @@
+# Post-ship_seq normalization (contract § 3.1, § 4.3, § 4.5, § 4.13; review F15 & Round 4):
+# 1. Vector's Lua v2 bridge encodes an empty array table `{}` as a JSON object
+#    and converts JSON `null` values inside objects to `""`; restore empty array
+#    fields back to `[]`, drop empty optional `journals`, and restore `null`
+#    timestamps inside `journals[]` before `sinks.store`, without fabricating
+#    `inputs = []` when `counters_unread == true`.
+# 2. Compute `hb` `event_id` from `(host, boot_id, ship_run, ship_seq)` so two
+#    starts within the same UTC minute never collide under § 3.1 dedup while
+#    HTTP retries keep the identical `event_id`.
+
+if .stream == "hb" {
+  if exists(.inputs) && is_object(.inputs) && .inputs == {} {
+    .inputs = []
+  }
+  if is_object(.ship_seqs) && .ship_seqs == {} {
+    .ship_seqs = []
+  }
+  if exists(.journals) {
+    if is_object(.journals) && .journals == {} {
+      del(.journals)
+    } else if is_array(.journals) {
+      .journals = map_values(array!(.journals)) -> |j| {
+        if is_object(j) {
+          if j.oldest == "" { j.oldest = null }
+          if j.cursor == "" { j.cursor = null }
+          if j.start == "" { j.start = null }
+        }
+        j
+      }
+    }
+  }
+  if is_string(.host) && is_string(.boot_id) && is_string(.ship_run) && is_integer(.ship_seq) {
+    hb_canon = "v1|hb|" + string!(.host) + "|" + string!(.boot_id) + "|" + string!(.ship_run) + "|" + to_string(int!(.ship_seq))
+    .event_id = "v1:" + slice!(sha2(hb_canon, variant: "SHA-256"), 0, 24)
+  }
+}
+
+if (.stream == "launch" || .stream == "pick") && is_object(.ancestors) && .ancestors == {} {
+  .ancestors = []
+}
+.

@@ -1,0 +1,276 @@
+# Parse and strictly allowlist NDJSON events from `audit.jsonl` (and rotated
+# `audit.jsonl.1`) for streams: `seat`, `launch`, `req`, `pick`, `binding`
+# (modules/obs/contract.md § 1, § 2.4, § 3, § 4.2–4.6, § 8).
+#
+# - Rejects invalid JSON, naive local timestamps (must carry Z or ±HH:MM),
+#   invalid event_id, unknown streams, missing required fields, bad enums, or
+#   invalid ancestor entries (`lines_rejected` in hb).
+# - Builds a brand-new allowlisted object per stream so unexpected/forbidden
+#   keys (rows, prompt, input_tokens, argv, url, body, ...) NEVER pass.
+# - Preserves writer's `event_id` verbatim for end-to-end idempotency.
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "desk"
+env_boot_id = downcase(get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000")
+source_label = "file:audit.jsonl"
+
+raw_line = strip_whitespace(string(.message) ?? "")
+doc, jerr = parse_json(raw_line)
+
+if jerr != null || !is_object(doc) {
+  . = {
+    "_audit_kind": "rejected",
+    "_metric_source": source_label,
+  }
+} else {
+  schema_v = int(doc.schema_v) ?? 0
+  stream = string(doc.stream) ?? ""
+  event_id = string(doc.event_id) ?? ""
+  raw_time = string(doc._time) ?? ""
+
+  # Validate RFC 3339 with explicit Z or numeric offset (reject naive local times).
+  time_has_tz = match(raw_time, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])$')
+  parsed_ts, ts_err = parse_timestamp(raw_time, format: "%+")
+  time_utc = if time_has_tz && ts_err == null {
+    if ends_with(raw_time, "Z") {
+      raw_time
+    } else {
+      format_timestamp!(parsed_ts, format: "%Y-%m-%dT%H:%M:%S%.3fZ")
+    }
+  } else {
+    ""
+  }
+
+  raw_boot = downcase(string(doc.boot_id) ?? "")
+  boot_id = if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+    raw_boot
+  } else if raw_boot == "" {
+    env_boot_id
+  } else {
+    ""
+  }
+
+  base_ok = (schema_v == 1) &&
+            match(event_id, r'^v1:[0-9a-f]{24}$') &&
+            time_utc != "" &&
+            boot_id != ""
+
+  if !base_ok {
+    . = {
+      "_audit_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  } else if stream == "seat" {
+    sid = string(doc.session_id) ?? ""
+    ev_type = string(doc.event) ?? ""
+    pid_present = exists(doc.pid) && is_integer(doc.pid)
+    pid_v = if pid_present { int!(doc.pid) } else { 0 }
+    ev_ok = (ev_type == "start" || ev_type == "end" || ev_type == "spawn")
+    pid_ok = if (ev_type == "start" || ev_type == "end") { pid_present && pid_v > 0 } else { !exists(doc.pid) || (pid_present && pid_v > 0) }
+    if sid == "" || !ev_ok || !pid_ok {
+      . = { "_audit_kind": "rejected", "_metric_source": source_label }
+    } else {
+      prof = string(doc.profile) ?? ""
+      msg = "seat " + ev_type + " " + sid
+      if prof != "" { msg = msg + " profile=" + prof }
+      if pid_present && pid_v > 0 { msg = msg + " pid=" + to_string(pid_v) }
+      out = {
+        "_audit_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!(msg, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "seat",
+        "boot_id": boot_id,
+        "session_id": sid,
+        "event": ev_type,
+      }
+      if pid_present && pid_v > 0 { out.pid = pid_v }
+      if (string(doc.cgroup) ?? "") != "" { out.cgroup = string!(doc.cgroup) }
+      if prof != "" { out.profile = prof }
+      if (string(doc.launcher) ?? "") != "" { out.launcher = string!(doc.launcher) }
+      if (string(doc.model) ?? "") != "" { out.model = string!(doc.model) }
+      if (string(doc.spawned_by) ?? "") != "" { out.spawned_by = string!(doc.spawned_by) }
+      if (string(doc.cwd) ?? "") != "" { out.cwd = string!(doc.cwd) }
+      . = out
+    }
+  } else if stream == "launch" {
+    prof = string(doc.profile) ?? ""
+    pid_ok = exists(doc.pid) && is_integer(doc.pid) && int!(doc.pid) > 0
+    cwd = string(doc.cwd) ?? ""
+    anc_ok = is_array(doc.ancestors) && length!(doc.ancestors) <= 3
+    clean_anc = []
+    if anc_ok {
+      for_each(array!(doc.ancestors)) -> |_i, item| {
+        if !is_object(item) || !is_integer(item.pid) || !is_string(item.exe) {
+          anc_ok = false
+        } else {
+          ex = string!(item.exe)
+          if ex == "" || match(ex, r'\s') {
+            anc_ok = false
+          } else {
+            clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
+          }
+        }
+      }
+    }
+    has_sp = exists(doc.script_path)
+    sp = string(doc.script_path) ?? ""
+    sp_ok = !has_sp || (is_string(doc.script_path) && starts_with(sp, "/") && !match(sp, r'[\s\x00-\x1f]'))
+    if prof == "" || !pid_ok || cwd == "" || !anc_ok || !sp_ok {
+      . = { "_audit_kind": "rejected", "_metric_source": source_label }
+    } else {
+      pid_v = int!(doc.pid)
+      launcher = string(doc.launcher) ?? ""
+      msg = "launch " + prof + " pid=" + to_string(pid_v)
+      if launcher != "" { msg = msg + " launcher=" + launcher }
+      out = {
+        "_audit_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!(msg, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "launch",
+        "boot_id": boot_id,
+        "profile": prof,
+        "pid": pid_v,
+        "ancestors": clean_anc,
+        "cwd": cwd,
+      }
+      if (string(doc.cgroup) ?? "") != "" { out.cgroup = string!(doc.cgroup) }
+      if (string(doc.systemd_unit) ?? "") != "" { out.systemd_unit = string!(doc.systemd_unit) }
+      if has_sp && sp != "" { out.script_path = sp }
+      if (string(doc.session_id) ?? "") != "" { out.session_id = string!(doc.session_id) }
+      if launcher != "" { out.launcher = launcher }
+      . = out
+    }
+  } else if stream == "req" {
+    sid = string(doc.session_id) ?? ""
+    rid = string(doc.request_id) ?? ""
+    if sid == "" || rid == "" {
+      . = { "_audit_kind": "rejected", "_metric_source": source_label }
+    } else {
+      model = string(doc.model) ?? ""
+      msg = "req " + sid + " " + rid
+      if model != "" { msg = msg + " model=" + model }
+      out = {
+        "_audit_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!(msg, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "req",
+        "boot_id": boot_id,
+        "session_id": sid,
+        "request_id": rid,
+      }
+      if model != "" { out.model = model }
+      if (string(doc.profile) ?? "") != "" { out.profile = string!(doc.profile) }
+      . = out
+    }
+  } else if stream == "pick" {
+    picked = string(doc.picked) ?? ""
+    picker = string(doc.picker) ?? ""
+    strategy = string(doc.strategy) ?? ""
+    pid_ok = exists(doc.pid) && is_integer(doc.pid) && int!(doc.pid) > 0
+    cwd = string(doc.cwd) ?? ""
+    anc_ok = is_array(doc.ancestors) && length!(doc.ancestors) <= 3
+    clean_anc = []
+    if anc_ok {
+      for_each(array!(doc.ancestors)) -> |_i, item| {
+        if !is_object(item) || !is_integer(item.pid) || !is_string(item.exe) {
+          anc_ok = false
+        } else {
+          ex = string!(item.exe)
+          if ex == "" || match(ex, r'\s') {
+            anc_ok = false
+          } else {
+            clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
+          }
+        }
+      }
+    }
+    has_sp = exists(doc.script_path)
+    sp = string(doc.script_path) ?? ""
+    sp_ok = !has_sp || (is_string(doc.script_path) && starts_with(sp, "/") && !match(sp, r'[\s\x00-\x1f]'))
+    if picked == "" || (picker != "claude" && picker != "agy") || strategy == "" || !pid_ok || cwd == "" || !anc_ok || !sp_ok {
+      . = { "_audit_kind": "rejected", "_metric_source": source_label }
+    } else {
+      pid_v = int!(doc.pid)
+      msg = "pick " + picker + " picked=" + picked + " strategy=" + strategy + " pid=" + to_string(pid_v)
+      out = {
+        "_audit_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!(msg, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "pick",
+        "boot_id": boot_id,
+        "picked": picked,
+        "picker": picker,
+        "strategy": strategy,
+        "pid": pid_v,
+        "ancestors": clean_anc,
+        "cwd": cwd,
+      }
+      if (string(doc.launch_model) ?? "") != "" { out.launch_model = string!(doc.launch_model) }
+      if (string(doc.cgroup) ?? "") != "" { out.cgroup = string!(doc.cgroup) }
+      if (string(doc.systemd_unit) ?? "") != "" { out.systemd_unit = string!(doc.systemd_unit) }
+      if has_sp && sp != "" { out.script_path = sp }
+      if (string(doc.session_id) ?? "") != "" { out.session_id = string!(doc.session_id) }
+      . = out
+    }
+  } else if stream == "binding" {
+    prof = string(doc.profile) ?? ""
+    acct = string(doc.account) ?? ""
+    prov = string(doc.account_provider) ?? ""
+    etag = string(doc.exit_tag) ?? ""
+    reason = string(doc.reason) ?? ""
+    eip = string(doc.exit_ip) ?? ""
+    eip_ok = eip == "" || is_ipv4(eip) || is_ipv6(eip)
+    prov_ok = prov == "anthropic" || prov == "google" || prov == "openai" || prov == "other"
+    reason_ok = reason == "change" || reason == "daily" || reason == "retire"
+    if prof == "" || acct == "" || !prov_ok || etag == "" || !reason_ok || !eip_ok {
+      . = { "_audit_kind": "rejected", "_metric_source": source_label }
+    } else {
+      msg = "binding " + reason + " " + prof + " -> " + acct + " via " + etag
+      if eip != "" { msg = msg + " (" + eip + ")" }
+      out = {
+        "_audit_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!(msg, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "binding",
+        "boot_id": boot_id,
+        "profile": prof,
+        "account": acct,
+        "account_provider": prov,
+        "exit_tag": etag,
+        "reason": reason,
+      }
+      if eip != "" { out.exit_ip = eip }
+      . = out
+    }
+  } else {
+    . = {
+      "_audit_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  }
+}

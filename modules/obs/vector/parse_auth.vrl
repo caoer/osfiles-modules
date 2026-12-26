@@ -1,0 +1,487 @@
+# Parse journald lines for `sshd` (sshd / sshd-session) and `sudo` into strict
+# allowlisted `auth` events (modules/obs/contract.md § 4.9).
+#
+# CRITICAL redaction invariants (contract § 1, review F14, R2-12, R2-13, R2-29):
+#   - SSH regexes are end-anchored (`from <ip> port <port>...$`), allow optional
+#     key-fingerprint and SSH-cert tails on both Accepted and Failed lines,
+#     validate `src_ip` with `is_ipv4`/`is_ipv6` BEFORE setting `src_ip` or
+#     interpolating into `_msg`, and validate `user` against strict username
+#     grammar (`^[A-Za-z0-9._@-]{1,64}$`), replacing untrusted attacker strings
+#     (spaces, URLs, queries) with `<invalid>`.
+#   - `sudo` requires positive accept grammar (`TTY=`/`PWD=` prefix) for
+#     `result="accept"`, classifies `a password is required` and other refusal
+#     messages as `deny`, rejects ambiguous lines containing multiple ` ; USER=`
+#     or ` ; COMMAND=<exe>` segments, anchors to the final ` ; USER=... ; COMMAND=`
+#     boundary with a validated executable path, and discards all command
+#     arguments and `PWD=`.
+#
+# Output classification (`._auth_kind`):
+#   "emit"          -> valid `auth` event ready for mask pass -> store
+#   "expected_drop" -> known non-auth informational sshd/sudo lines
+#   "rejected"      -> unrecognized / changed log format (surfaces in hb.inputs[].lines_rejected)
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "desk"
+env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
+source_label = "journald:auth"
+
+raw_boot = downcase(string(._BOOT_ID) ?? "")
+boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
+  slice!(raw_boot, 0, 8) + "-" + slice!(raw_boot, 8, 12) + "-" + slice!(raw_boot, 12, 16) + "-" + slice!(raw_boot, 16, 20) + "-" + slice!(raw_boot, 20, 32)
+} else if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+  raw_boot
+} else {
+  downcase(env_boot_id)
+}
+
+rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+mono_us_str = string(.__MONOTONIC_TIMESTAMP) ?? ""
+rt_us, rt_err = parse_int(rt_us_str)
+if rt_err != null || rt_us <= 0 || mono_us_str == "" {
+  . = {
+    "_auth_kind": "rejected",
+    "_metric_source": source_label,
+  }
+} else {
+  ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
+  time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+  canonical = "v1|auth|" + host_cfg + "|" + boot_id + "|" + rt_us_str + "|" + mono_us_str
+  event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
+
+  ident = string(.SYSLOG_IDENTIFIER) ?? ""
+  msg = strip_whitespace(string(.message) ?? "")
+
+  is_sudo = ident == "sudo"
+  is_sshd = !is_sudo && (ident == "sshd" || ident == "sshd-session")
+
+  if is_sshd {
+    # End-anchored SSH regexes: greedy `(?P<user>.*)` matches up to the FINAL
+    # `from <ip> port <port>` emitted by sshd so attacker-supplied usernames
+    # containing `from 10.x port 22` cannot spoof src_ip/src_port (review F14).
+    # Optional `: <keytype> SHA256:<fp> [cert tail]` matches both Accepted and
+    # Failed publickey/cert lines (R2-12).
+    acc, acc_err = parse_regex(
+      msg,
+      r'^Accepted (?P<method>\S+) for (?P<user>.+) from (?P<ip>\S+) port (?P<port>\d+) ssh2(?::\s+\S+\s+(?P<fp>SHA256:[A-Za-z0-9+/=]{32,64})(?:\s+.*)?)?$'
+    )
+    fail_m, fail_err = parse_regex(
+      msg,
+      r'^Failed (?P<method>\S+) for (?:invalid user )?(?P<user>.*) from (?P<ip>\S+) port (?P<port>\d+) ssh2(?::\s+\S+\s+(?P<fp>SHA256:[A-Za-z0-9+/=]{32,64})(?:\s+.*)?)?$'
+    )
+    inv_m, inv_err = parse_regex(
+      msg,
+      r'^Invalid user (?P<user>.*) from (?P<ip>\S+) port (?P<port>\d+)$'
+    )
+    cc_auth, cc_auth_err = parse_regex(
+      msg,
+      r'^Connection closed by (?:authenticating|invalid) user (?P<user>.*) (?P<ip>\S+) port (?P<port>\d+)(?:\s+\[preauth\])?$'
+    )
+    pam_open, pam_open_err = parse_regex(
+      msg,
+      r'^pam_unix\(sshd:session\):\s+session opened for user (?P<user>[^\s(]+)'
+    )
+    pam_close, pam_close_err = parse_regex(
+      msg,
+      r'^pam_unix\(sshd:session\):\s+session closed for user (?P<user>[^\s(]+)'
+    )
+
+    if acc_err == null {
+      ip_s = string!(acc.ip)
+      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+        . = {
+          "_auth_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        raw_m = string!(acc.method)
+        method = if raw_m == "publickey" {
+          "publickey"
+        } else if raw_m == "password" {
+          "password"
+        } else if starts_with(raw_m, "keyboard-interactive") {
+          "keyboard-interactive"
+        } else {
+          "none"
+        }
+        raw_u = strip_whitespace(string!(acc.user))
+        u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+        p = parse_int(acc.port) ?? 0
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sshd accept user=" + u + " src=" + ip_s + " method=" + method, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sshd",
+          "user": u,
+          "result": "accept",
+          "src_ip": ip_s,
+          "method": method,
+        }
+        if p >= 1 && p <= 65535 { ev.src_port = p }
+        if method == "publickey" && is_string(acc.fp) && string!(acc.fp) != "" {
+          ev.key_fp = string!(acc.fp)
+        }
+        . = ev
+      }
+    } else if fail_err == null {
+      ip_s = string!(fail_m.ip)
+      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+        . = {
+          "_auth_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        raw_m = string!(fail_m.method)
+        method = if raw_m == "publickey" {
+          "publickey"
+        } else if raw_m == "password" {
+          "password"
+        } else if starts_with(raw_m, "keyboard-interactive") {
+          "keyboard-interactive"
+        } else {
+          "none"
+        }
+        raw_u = strip_whitespace(string!(fail_m.user))
+        u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+        p = parse_int(fail_m.port) ?? 0
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sshd deny user=" + u + " src=" + ip_s + " method=" + method, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sshd",
+          "user": u,
+          "result": "deny",
+          "src_ip": ip_s,
+          "method": method,
+        }
+        if p >= 1 && p <= 65535 { ev.src_port = p }
+        if method == "publickey" && is_string(fail_m.fp) && string!(fail_m.fp) != "" {
+          ev.key_fp = string!(fail_m.fp)
+        }
+        . = ev
+      }
+    } else if inv_err == null {
+      ip_s = string!(inv_m.ip)
+      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+        . = {
+          "_auth_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        raw_u = strip_whitespace(string!(inv_m.user))
+        u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+        p = parse_int(inv_m.port) ?? 0
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sshd deny user=" + u + " src=" + ip_s, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sshd",
+          "user": u,
+          "result": "deny",
+          "src_ip": ip_s,
+        }
+        if p >= 1 && p <= 65535 { ev.src_port = p }
+        . = ev
+      }
+    } else if cc_auth_err == null {
+      ip_s = string!(cc_auth.ip)
+      if !(is_ipv4(ip_s) || is_ipv6(ip_s)) {
+        . = {
+          "_auth_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        raw_u = strip_whitespace(string!(cc_auth.user))
+        u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+        p = parse_int(cc_auth.port) ?? 0
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sshd deny user=" + u + " src=" + ip_s, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sshd",
+          "user": u,
+          "result": "deny",
+          "src_ip": ip_s,
+        }
+        if p >= 1 && p <= 65535 { ev.src_port = p }
+        . = ev
+      }
+    } else if pam_open_err == null {
+      raw_u = string!(pam_open.user)
+      u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+      . = {
+        "_auth_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!("auth sshd session_open user=" + u, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "auth",
+        "boot_id": boot_id,
+        "service": "sshd",
+        "user": u,
+        "result": "session_open",
+      }
+    } else if pam_close_err == null {
+      raw_u = string!(pam_close.user)
+      u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+      . = {
+        "_auth_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": slice!("auth sshd session_close user=" + u, 0, 512),
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "auth",
+        "boot_id": boot_id,
+        "service": "sshd",
+        "user": u,
+        "result": "session_close",
+      }
+    } else if match(msg, r'^(?:Connection from |Accepted key |Postponed publickey for |User child is on pid |Received disconnect from |Disconnected from |Connection closed by (?:user \S+ |\S+ )?.*port \d+|Connection closed by (?:\S+ )?port \d+|Connection reset by |Closing connection to |Transferred: |srclimit_penalise:|Server listening on |Starting session:|Close session:|Banner exchange:|banner exchange:|Did not receive identification string|kex_exchange_identification:|Timeout before authentication|pam_env\()') {
+      . = {
+        "_auth_kind": "expected_drop",
+        "_metric_source": source_label,
+      }
+    } else {
+      . = {
+        "_auth_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    }
+  } else if is_sudo {
+    # Verify sudo sender provenance (R4-1):
+    #   - Pinned _EXE (`OBS_SUDO_EXE` or `/run/wrappers/bin/sudo`): verified (`sender_verified` absent)
+    #   - Missing _EXE with `_TRANSPORT == "syslog"` and `SYSLOG_FACILITY == "10"`:
+    #     fast-exit race -> parse strictly and emit `sender_verified: false`
+    #   - Any other line claiming SYSLOG_IDENTIFIER == "sudo" (e.g. `logger -t sudo`
+    #     with non-sudo _EXE or wrong transport/facility): rejected into lines_rejected.
+    pinned_sudo = get_env_var("OBS_SUDO_EXE") ?? ""
+    exe_s = string(._EXE) ?? ""
+    sudo_exe_ok = (pinned_sudo != "" && exe_s == pinned_sudo) || exe_s == "/run/wrappers/bin/sudo" || (pinned_sudo == "" && match(exe_s, r'^/nix/store/[^/\s]+-sudo-[^/\s]+/bin/sudo$'))
+    sudo_unproven = !sudo_exe_ok && exe_s == "" && (string(._TRANSPORT) ?? "") == "syslog" && (string(.SYSLOG_FACILITY) ?? "") == "10"
+
+    if !sudo_exe_ok && !sudo_unproven {
+      . = {
+        "_auth_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    } else if match(msg, r'^pam_(?:env|unix\(sudo:auth\))') {
+      . = {
+        "_auth_kind": "expected_drop",
+        "_metric_source": source_label,
+      }
+    } else {
+      sudo_cont, sudo_cont_err = parse_regex(msg, r'^(?P<user>\S+)\s*:\s*\(command continued\)')
+      sudo_deny, sudo_deny_err = parse_regex(
+        msg,
+        r'^(?P<user>[A-Za-z0-9._@-]{1,64})\s*:\s*(?:command not allowed|user NOT in sudoers|user NOT authorized|authentication failure|\d+ incorrect password attempts?|a password is required|account validation failure|conversation failed|no tty present|(?i:sorry,))'
+      )
+      sudo_hdr, sudo_hdr_err = parse_regex(msg, r'^(?P<user>[A-Za-z0-9._@-]{1,64})\s*:\s*(?P<body>.+)$')
+      sudo_has_cmd = false
+      sudo_positive_accept = false
+      sudo_user = ""
+      sudo_target = ""
+      sudo_exe = ""
+      if sudo_hdr_err == null {
+        sudo_user = string!(sudo_hdr.user)
+        body_s = string!(sudo_hdr.body)
+        # Positive accept grammar: sudo's accepted command lines begin directly
+        # with structured key=value metadata (TTY=, TSID=, or PWD=).
+        sudo_positive_accept = match(body_s, r'^(?:TTY=\S+\s+;\s+|TSID=\S+\s+;\s+|PWD=)')
+
+        # Strict R4-2 grammar: executable and target_user ONLY when PWD, USER,
+        # and COMMAND each appear once and in this exact order, with an
+        # executable wholly matching /[A-Za-z0-9._+/-]+. Every other form gives
+        # executable="ambiguous" and no target_user or line text.
+        has_dup_key = match(body_s, r'(?s)(?:PWD=.*PWD=|USER=.*USER=|COMMAND=.*COMMAND=|ENV=.*ENV=|CWD=.*CWD=)')
+        if !has_dup_key {
+          cmd_m, cmd_err = parse_regex(
+            body_s,
+            r'^(?:(?:TTY|TSID)=[^;\n]+\s+;\s+)*PWD=[^;\n]+\s+;\s+USER=(?P<target>[A-Za-z0-9._@-]{1,64})\s+;\s+(?:(?:GROUP|CHROOT|CWD|TSID|ENV)=[^;\n]+\s+;\s+)*COMMAND=(?P<exe>/[A-Za-z0-9._+/-]+)(?:\s|$)'
+          )
+          if cmd_err == null {
+            sudo_target = string!(cmd_m.target)
+            sudo_exe = string!(cmd_m.exe)
+            sudo_has_cmd = true
+          }
+        }
+      }
+      pam_open, pam_open_err = parse_regex(
+        msg,
+        r'^pam_unix\(sudo:session\):\s+session opened for user (?P<target>[^\s(]+)(?:\(uid=\d+\))?\s+by\s+(?P<user>[^\s(]*)\(uid=\d+\)'
+      )
+      pam_close, pam_close_err = parse_regex(
+        msg,
+        r'^pam_unix\(sudo:session\):\s+session closed for user (?P<target>[^\s(]+)'
+      )
+
+      if sudo_cont_err == null {
+        raw_u = string!(sudo_cont.user)
+        u = if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sudo accept user=" + u + " exe=ambiguous", 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sudo",
+          "user": u,
+          "result": "accept",
+          "executable": "ambiguous",
+        }
+        if sudo_unproven { ev.sender_verified = false }
+        . = ev
+      } else if sudo_deny_err == null {
+        u = string!(sudo_deny.user)
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sudo deny user=" + u + " exe=ambiguous", 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sudo",
+          "user": u,
+          "result": "deny",
+          "executable": "ambiguous",
+        }
+        if sudo_unproven { ev.sender_verified = false }
+        . = ev
+      } else if sudo_positive_accept && sudo_has_cmd {
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sudo accept user=" + sudo_user + " target=" + sudo_target + " exe=" + sudo_exe, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sudo",
+          "user": sudo_user,
+          "result": "accept",
+          "target_user": sudo_target,
+          "executable": sudo_exe,
+        }
+        if sudo_unproven { ev.sender_verified = false }
+        . = ev
+      } else if sudo_positive_accept {
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sudo accept user=" + sudo_user + " exe=ambiguous", 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sudo",
+          "user": sudo_user,
+          "result": "accept",
+          "executable": "ambiguous",
+        }
+        if sudo_unproven { ev.sender_verified = false }
+        . = ev
+      } else if pam_open_err == null {
+        raw_t = string!(pam_open.target)
+        t = if match(raw_t, r'^[A-Za-z0-9._@-]{1,64}$') { raw_t } else { "<invalid>" }
+        raw_u = string!(pam_open.user)
+        u = if raw_u == "" { "root" } else if match(raw_u, r'^[A-Za-z0-9._@-]{1,64}$') { raw_u } else { "<invalid>" }
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sudo session_open user=" + u + " target=" + t, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sudo",
+          "user": u,
+          "result": "session_open",
+          "target_user": t,
+        }
+        if sudo_unproven { ev.sender_verified = false }
+        . = ev
+      } else if pam_close_err == null {
+        raw_t = string!(pam_close.target)
+        t = if match(raw_t, r'^[A-Za-z0-9._@-]{1,64}$') { raw_t } else { "<invalid>" }
+        ev = {
+          "_auth_kind": "emit",
+          "_metric_source": source_label,
+          "schema_v": 1,
+          "_time": time_utc,
+          "_msg": slice!("auth sudo session_close target=" + t, 0, 512),
+          "event_id": event_id,
+          "host": host_cfg,
+          "class": class_cfg,
+          "stream": "auth",
+          "boot_id": boot_id,
+          "service": "sudo",
+          "user": t,
+          "result": "session_close",
+          "target_user": t,
+        }
+        if sudo_unproven { ev.sender_verified = false }
+        . = ev
+      } else {
+        . = {
+          "_auth_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      }
+    }
+  } else {
+    . = {
+      "_auth_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  }
+}

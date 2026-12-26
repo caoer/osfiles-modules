@@ -1,0 +1,176 @@
+# Parse hypervisor kernel firewall journal lines (`_TRANSPORT=kernel`) into
+# strict allowlisted `kfw` events (modules/obs/contract.md § 4.10).
+#
+# Supported nftables log prefixes:
+#   - `no-direct-anthropic <guest>: ...` (modules/nixos/no-direct-anthropic.nix,
+#     including multi-word group labels such as "box segment", "spine VMs",
+#     and "timeline-lax via egress-lax-1")
+#   - `anthropic-block (v4|v6): ...`     (coscene-stex firewall rules)
+#
+# Because nftables rate-limits these log rules, `kfw` proves occurrence rather
+# than exact packet counts.
+#
+# Output classification (`._kfw_kind`):
+#   "emit"          -> valid `kfw` event ready for mask -> ship_seq -> store
+#   "expected_drop" -> unrelated kernel dmesg lines
+#   "rejected"      -> matching firewall prefix with missing/malformed fields
+
+host_cfg = get_env_var("OBS_HOST") ?? "unknown"
+class_cfg = get_env_var("OBS_CLASS") ?? "hypervisor"
+env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
+source_label = "journald:kfw"
+
+raw_msg = strip_whitespace(string(.message) ?? "")
+# Strip optional leading kernel uptime stamp `[ 1234.567890] `
+msg = replace(raw_msg, r'^\[\s*\d+\.\d+\]\s*', "")
+
+is_kfw_prefix = match(msg, r'^(?:no-direct-anthropic|anthropic-block)(?:\b|:)')
+nda_m, nda_err = parse_regex(msg, r'^no-direct-anthropic\s+(?P<guest>[A-Za-z0-9 ._/-]{1,64}):\s*(?P<kv>.*)$')
+ab_m, ab_err = parse_regex(msg, r'^anthropic-block\s+(?P<family>v4|v6):\s*(?P<kv>.*)$')
+
+if !is_kfw_prefix {
+  . = {
+    "_kfw_kind": "expected_drop",
+    "_metric_source": source_label,
+  }
+} else if nda_err != null && ab_err != null {
+  # Any line starting with a firewall prefix that fails regex parsing MUST be
+  # rejected (never silently dropped as expected_drop; review F5).
+  . = {
+    "_kfw_kind": "rejected",
+    "_metric_source": source_label,
+  }
+} else {
+  raw_boot = downcase(string(._BOOT_ID) ?? "")
+  boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
+    slice!(raw_boot, 0, 8) + "-" + slice!(raw_boot, 8, 12) + "-" + slice!(raw_boot, 12, 16) + "-" + slice!(raw_boot, 16, 20) + "-" + slice!(raw_boot, 20, 32)
+  } else if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+    raw_boot
+  } else {
+    downcase(env_boot_id)
+  }
+
+  rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+  mono_us_str = string(.__MONOTONIC_TIMESTAMP) ?? ""
+  rt_us, rt_err = parse_int(rt_us_str)
+  if rt_err != null || rt_us <= 0 || mono_us_str == "" {
+    . = {
+      "_kfw_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  } else {
+    kv = if nda_err == null { string!(nda_m.kv) } else { string!(ab_m.kv) }
+    nda_label = if nda_err == null { strip_whitespace(string!(nda_m.guest)) } else { "" }
+    rule = if nda_err == null {
+      "no-direct-anthropic " + nda_label
+    } else {
+      "anthropic-block " + string!(ab_m.family)
+    }
+
+    physin_m, physin_err = parse_regex(kv, r'(?:^|\s)PHYSIN=(?P<v>\S+)')
+    in_m, in_err = parse_regex(kv, r'(?:^|\s)IN=(?P<v>\S+)')
+    src_m, src_err = parse_regex(kv, r'(?:^|\s)SRC=(?P<v>\S+)')
+    dst_m, dst_err = parse_regex(kv, r'(?:^|\s)DST=(?P<v>\S+)')
+    proto_m, proto_err = parse_regex(kv, r'(?:^|\s)PROTO=(?P<v>\S+)')
+    dpt_m, dpt_err = parse_regex(kv, r'(?:^|\s)DPT=(?P<v>\S+)')
+
+    physin_raw = if physin_err == null { string!(physin_m.v) } else { "" }
+    in_raw = if in_err == null { string!(in_m.v) } else { "" }
+    physin = if match(physin_raw, r'^[A-Za-z0-9._@-]{1,32}$') { physin_raw } else { "" }
+    in_if = if match(in_raw, r'^[A-Za-z0-9._@-]{1,32}$') { in_raw } else { "" }
+    iif = if physin != "" { physin } else { in_if }
+
+    src_ip = if src_err == null { string!(src_m.v) } else { "" }
+    dst_ip = if dst_err == null { string!(dst_m.v) } else { "" }
+    raw_proto = if proto_err == null { downcase(string!(proto_m.v)) } else { "" }
+
+    valid_src = src_ip != "" && (is_ipv4(src_ip) || is_ipv6(src_ip))
+    valid_dst = dst_ip != "" && (is_ipv4(dst_ip) || is_ipv6(dst_ip))
+
+    proto = if raw_proto == "tcp" {
+      "tcp"
+    } else if raw_proto == "udp" {
+      "udp"
+    } else if raw_proto == "icmp" {
+      "icmp"
+    } else if raw_proto == "icmpv6" || raw_proto == "ipv6-icmp" {
+      "icmpv6"
+    } else if raw_proto != "" {
+      "other"
+    } else {
+      ""
+    }
+
+    # For multi-word wildcard group labels (e.g. "box segment", "spine VMs",
+    # "timeline-lax via egress-lax-1"), prefer PHYSIN (exact guest tap/veth)
+    # when present while preserving the full rule string in `rule`.
+    guest = if nda_err == null {
+      if contains(nda_label, " ") && physin != "" {
+        physin
+      } else {
+        nda_label
+      }
+    } else if physin != "" {
+      physin
+    } else if valid_src {
+      src_ip
+    } else {
+      ""
+    }
+
+    dpt_bad = false
+    dst_port = null
+    if dpt_err == null {
+      p, p_err = parse_int(string!(dpt_m.v))
+      if p_err != null || p < 1 || p > 65535 {
+        dpt_bad = true
+      } else {
+        dst_port = p
+      }
+    }
+
+    if !valid_src || !valid_dst || proto == "" || guest == "" || dpt_bad {
+      . = {
+        "_kfw_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    } else {
+      ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
+      time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+      canonical = "v1|kfw|" + host_cfg + "|" + boot_id + "|" + rt_us_str + "|" + mono_us_str
+      event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
+
+      dst_disp = if dst_port != null {
+        dst_ip + ":" + to_string(dst_port)
+      } else {
+        dst_ip
+      }
+      summary = slice!("kfw " + rule + " " + src_ip + " -> " + dst_disp + " " + proto, 0, 512)
+
+      ev = {
+        "_kfw_kind": "emit",
+        "_metric_source": source_label,
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": summary,
+        "event_id": event_id,
+        "host": host_cfg,
+        "class": class_cfg,
+        "stream": "kfw",
+        "boot_id": boot_id,
+        "rule": rule,
+        "guest": guest,
+        "src_ip": src_ip,
+        "dst_ip": dst_ip,
+        "proto": proto,
+      }
+      if iif != "" {
+        ev.iif = iif
+      }
+      if dst_port != null {
+        ev.dst_port = dst_port
+      }
+      . = ev
+    }
+  }
+}

@@ -1,0 +1,19 @@
+# Parse `systemd-journald` rate-limit suppression notices into a numeric count
+# (`suppressed_count`) fed to `log_to_metric` for `hb.journald_suppressed`
+# (modules/obs/contract.md § 4.13, § 6).
+
+msg = string(.message) ?? ""
+m, err = parse_regex(msg, r'\bSuppressed\s+(?P<n>\d+)\s+messages\b')
+if err == null {
+  n = parse_int(m.n) ?? 0
+  if n > 0 {
+    . = {
+      "_suppressed_hit": true,
+      "suppressed_count": n,
+    }
+  } else {
+    . = { "_suppressed_hit": false }
+  }
+} else {
+  . = { "_suppressed_hit": false }
+}

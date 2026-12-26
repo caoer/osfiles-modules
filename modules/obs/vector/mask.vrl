@@ -1,0 +1,74 @@
+# Outbound hygiene pass applied to EVERY event before leaving the host
+# (modules/obs/contract.md § 1, § 2.1, § 2.3): strips internal routing tags
+# (`_*` except `_time` and `_msg`), enforces the 256 KiB VictoriaLogs line
+# size bound, and validates the stream against the host class's tenant allowlist.
+
+# Drop any internal routing metadata left by upstream transforms.
+del(._proxy_kind)
+del(._auth_kind)
+del(._audit_kind)
+del(._kfw_kind)
+del(._guest_kind)
+del(._canary_kind)
+del(._hb_kind)
+del(._metric_source)
+del(._drop_event)
+
+# Enforce the 256 KiB VictoriaLogs -insert.maxLineSizeBytes serialized line bound
+# on EVERY outbound event (contract § 2.1): UTF-8-safe clamp so no single event
+# triggers HTTP 413 on obs-fleet-door and drops sibling events in the same batch.
+if is_string(._msg) && length(string!(._msg)) > 512 {
+  ._msg = truncate(string!(._msg), 512)
+  if length(string!(._msg)) > 512 {
+    ._msg = truncate(string!(._msg), 128)
+  }
+}
+
+encoded_len = length(encode_json(.))
+if encoded_len > 260000 {
+  . = map_values(., recursive: true) -> |v| {
+    if is_string(v) && length(string!(v)) > 4096 {
+      truncate(string!(v), 1024, suffix: "...")
+    } else {
+      v
+    }
+  }
+  encoded_len = length(encode_json(.))
+}
+if encoded_len > 260000 {
+  . = map_values(., recursive: true) -> |v| {
+    if is_string(v) && length(string!(v)) > 512 {
+      truncate(string!(v), 128, suffix: "...")
+    } else {
+      v
+    }
+  }
+  encoded_len = length(encode_json(.))
+}
+
+# Final outbound guard: reject any event that still exceeds the 256 KiB door
+# line cap or carries a stream outside its tenant's Contract § 2.3 allowlist,
+# routing it to `internal:outbound_guard` (`obs_input_rejected_total`) so one
+# bad event never triggers HTTP 400/413 and poisons a batch of good lines.
+class_cfg = get_env_var("OBS_CLASS") ?? "desk"
+allowed_streams = if class_cfg == "member-box" || class_cfg == "cos" {
+  ["conn", "seat", "launch", "req", "pick", "binding", "auth", "hb", "canary"]
+} else if class_cfg == "mac" {
+  ["mac", "seat", "launch", "req", "pick", "binding", "hb", "canary"]
+} else if class_cfg == "door" {
+  ["door", "signin"]
+} else if class_cfg == "store" {
+  ["query"]
+} else {
+  ["conn", "seat", "launch", "req", "pick", "binding", "auth", "kfw", "guest", "hb", "canary"]
+}
+
+stream_val = string(.stream) ?? ""
+if stream_val == "" || !includes(allowed_streams, stream_val) {
+  ._outbound_reject_reason = "disallowed_stream"
+  ._metric_source = "internal:outbound_guard"
+} else if encoded_len > 260000 {
+  ._outbound_reject_reason = "oversized_line"
+  ._metric_source = "internal:outbound_guard"
+}
+.
