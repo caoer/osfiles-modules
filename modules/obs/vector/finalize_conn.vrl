@@ -10,12 +10,14 @@
 
 is_structured = (string(.conn_origin) ?? "") == "structured"
 has_in = bool(._has_in) ?? false
-has_in_from = bool(._has_in_from) ?? false
-has_in_to = bool(._has_in_to) ?? false
+has_in_from = (bool(._has_in_from) ?? false) || (bool(._is_in_from) ?? false)
+has_in_to = (bool(._has_in_to) ?? false) || (bool(._is_in_to) ?? false)
+has_packet_open = (bool(._has_packet_open) ?? false) || (bool(._is_packet_open) ?? false)
 has_out = bool(._has_out) ?? false
+is_packet_out = bool(._is_packet_out) ?? false
 has_proc = bool(._has_proc) ?? false
 
-if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in_from)) {
+if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in)) {
   . = { "_drop_event": true }
 } else {
   host_v = string(.host) ?? "unknown"
@@ -43,9 +45,14 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
   }
 
   # Must have valid conn_id, timestamp, port, and at least one of dst_ip or dst_name.
-  # A real inbound/outbound/structured connection missing destination fields is
-  # surfaced as rejected (never silently dropped; review F23b / P1 #4).
-  if conn_id == "" || time_utc == "" || open_ts_us == "" || dst_port < 1 || dst_port > 65535 || (dst_ip == "" && dst_name == "") {
+  # Destination-less UDP packet-mode multiplex/UoT sockets (`inbound multiplex packet
+  # connection` / `inbound UoT packet connection` paired with `outbound packet
+  # connection` without a single target) have no per-connection destination in
+  # pre-U17 sing-box logs and are dropped cleanly; any other missing-destination
+  # connection is surfaced as rejected (never silently dropped; review F23b / P1 #4).
+  if !is_structured && has_packet_open && !has_in_to && is_packet_out && conn_id != "" && time_utc != "" && open_ts_us != "" && dst_port == 0 && dst_ip == "" && dst_name == "" {
+    . = { "_drop_event": true }
+  } else if conn_id == "" || time_utc == "" || open_ts_us == "" || dst_port < 1 || dst_port > 65535 || (dst_ip == "" && dst_name == "") {
     . = {
       "_conn_rejected": true,
       "_metric_source": "internal:conn_finalize",

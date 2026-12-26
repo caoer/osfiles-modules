@@ -140,8 +140,12 @@ local function correlate_conn_line(log, ts_s)
   local cid = log.conn_id
   local is_in_from = log._is_in_from == true
   local is_in_to = log._is_in_to == true
+  local is_uot_open = log._is_uot_open == true
+  local is_packet_open = log._is_packet_open == true
   log._is_in_from = nil
   log._is_in_to = nil
+  log._is_uot_open = nil
+  log._is_packet_open = nil
   if not bid or not cid or cid == "" then
     return
   end
@@ -163,7 +167,22 @@ local function correlate_conn_line(log, ts_s)
       reused = true
     elseif is_in_to then
       local pair_stale = ts_s and existing.last_ts_s and (ts_s - existing.last_ts_s > INBOUND_PAIR_TTL_S)
-      if existing.has_in_to or existing.has_proc or pair_stale then
+      if existing.has_in_to or existing.has_proc or existing.has_packet_open or pair_stale then
+        reused = true
+      end
+    elseif is_uot_open then
+      local pair_stale = ts_s and existing.last_ts_s and (ts_s - existing.last_ts_s > INBOUND_PAIR_TTL_S)
+      if existing.has_in_to or existing.has_proc or existing.has_uot_open or existing.has_packet_open or pair_stale then
+        reused = true
+      end
+    elseif is_packet_open then
+      local pair_stale = ts_s and existing.last_ts_s and (ts_s - existing.last_ts_s > INBOUND_PAIR_TTL_S)
+      if existing.has_in_to or existing.has_proc or existing.has_packet_open or pair_stale then
+        reused = true
+      end
+    elseif is_outbound and existing.has_packet_open then
+      local pair_stale = ts_s and existing.last_ts_s and (ts_s - existing.last_ts_s > INBOUND_PAIR_TTL_S)
+      if pair_stale then
         reused = true
       end
     elseif is_inbound and existing.has_proc then
@@ -184,6 +203,7 @@ local function correlate_conn_line(log, ts_s)
     end
     if is_in_from then log._has_in_from = true end
     if is_in_to then log._has_in_to = true end
+    if is_packet_open then log._has_packet_open = true end
     local node = {
       key = key,
       open_ts_us = log._open_ts_us,
@@ -192,6 +212,8 @@ local function correlate_conn_line(log, ts_s)
       has_in = true,
       has_in_from = is_in_from,
       has_in_to = is_in_to,
+      has_uot_open = is_uot_open,
+      has_packet_open = is_packet_open,
       has_proc = false,
     }
     for i = 1, #NON_PROC_FIELDS do
@@ -255,8 +277,11 @@ local function correlate_conn_line(log, ts_s)
   if existing.has_proc then log._has_proc = true end
   if is_in_from then existing.has_in_from = true end
   if is_in_to then existing.has_in_to = true end
+  if is_uot_open then existing.has_uot_open = true end
+  if is_packet_open then existing.has_packet_open = true end
   if existing.has_in_from then log._has_in_from = true end
   if existing.has_in_to then log._has_in_to = true end
+  if existing.has_packet_open then log._has_packet_open = true end
 
   -- Evict immediately on outbound completion so conn_entries holds only
   -- currently in-flight connections (R3-12).

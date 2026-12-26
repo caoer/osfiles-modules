@@ -409,7 +409,9 @@ let
         _has_in = "retain";
         _has_in_from = "retain";
         _has_in_to = "retain";
+        _has_packet_open = "retain";
         _has_out = "retain";
+        _is_packet_out = "retain";
         _has_proc = "retain";
         _is_out = "retain";
         _metric_source = "discard";
