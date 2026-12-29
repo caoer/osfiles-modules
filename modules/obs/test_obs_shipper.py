@@ -1897,6 +1897,20 @@ def test_mk_shipper_config_nix_eval_u17_and_assertions(tmp_path: Path) -> None:
     proxyUnit = "auth.service";
     canary.enable = false;
   }};
+  vec57Built = mkConfig "vec57-host" {{
+    class = "cos";
+    package = pkgs.vector // {{ version = "0.57.0"; }};
+    enableProxy = true;
+    proxyUnit = "sing-box-entry.service";
+    canary.enable = false;
+  }};
+  vecVersionlessBuilt = mkConfig "vec-nolabel-host" {{
+    class = "cos";
+    package = builtins.removeAttrs pkgs.vector [ "version" ];
+    enableProxy = true;
+    proxyUnit = "sing-box-entry.service";
+    canary.enable = false;
+  }};
   vec58Built = mkConfig "vec58-host" {{
     class = "cos";
     package = pkgs.vector // {{ version = "0.58.0"; }};
@@ -1908,6 +1922,8 @@ in {{
   structured = structBuilt.vectorSettings;
   reduced = reducedBuilt.vectorSettings;
   disabledOk = disabledCollisionOk.vectorSettings;
+  vec57PromFlush = vec57Built.vectorSettings.sinks.prom.flush_period_secs;
+  vecVersionlessPromFlush = vecVersionlessBuilt.vectorSettings.sinks.prom.flush_period_secs;
   vec58PromFlush = vec58Built.vectorSettings.sinks.prom.flush_period_secs;
 }}
 """
@@ -1921,7 +1937,8 @@ in {{
     assert "prom_internal_filter" in st["transforms"]
     assert "prom_internal_filter" in st["sinks"]["prom"]["inputs"]
     assert "internal_metrics" not in st["sinks"]["prom"]["inputs"]
-    assert st["sinks"]["prom"]["flush_period_secs"] == 86400  # flake.lock nixpkgs ships Vector 0.57.0
+    assert data["vec57PromFlush"] == 31536000
+    assert data["vecVersionlessPromFlush"] == 31536000
     assert data["vec58PromFlush"] == 0
     assert data["disabledOk"]["sources"]["hb_exec"]["environment"]["OBS_PROXY_SOURCES"] == ""
 
@@ -2331,6 +2348,12 @@ def test_nixos_pp_bin_arg_re_across_all_parsers() -> None:
         "/opt/homebrew/sbin/nginx secret-arg",
         "//usr/bin/curl secret-arg",
         "/run/current-system/sw//bin/curl secret-arg",
+        "/run/current-system/sw/bin/./curl secret-arg",
+        "/usr/./bin/curl secret-arg",
+        "/bin/../usr/bin/curl secret-arg",
+        "/nix/var/nix/profiles/system-3-link/sw/bin/curl secret-arg",
+        "/nix/var/nix/profiles/default-12-link/bin/curl secret-arg",
+        "/nix/var/nix/profiles/per-user/alice/profile-4-link/bin/curl secret-arg",
     ]
     good_paths = [
         "/run/current-system/sw/bin/curl",
@@ -2446,16 +2469,29 @@ def test_dial_err_corr_state_machine_and_restart_isolation(tmp_path: Path) -> No
         {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "2", "_ts_s": t0 + 8, "tag": "open2"},
         {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "2", "_ts_s": t0 + 9, "tag": "de2-first"},
         {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "2", "_ts_s": t0 + 10, "tag": "de2-second"},
-        # 5. Stale open on quiet source u2 (t0+10) followed past startup grace (>900s) by uncountable structured_conn -> expired entry MUST NOT match!
+        # 5. Stale open on quiet source u2 (t0+10) followed past startup grace (>900s) by countable structured_conn ->
+        #    expired entry MUST NOT match AND MUST NOT pollute early_conns (verified by follow-up text_open within 5s emitting only text_open)!
         {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "5", "_ts_s": t0 + 10, "tag": "stale-open"},
-        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "5", "_ts_s": t0 + 1000, "_native_open_countable": False, "tag": "stale-sc"},
-        # 6. Post-startup-grace reverse-order early_conns: structured_conn before text_open within 15s emits BOTH text_open + native_open
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "5", "_ts_s": t0 + 1000, "_native_open_countable": True, "tag": "stale-sc"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "5", "_ts_s": t0 + 1002, "tag": "post-stale-to"},
+        # 5b. Invalid/omitted _ts_s and year-10000 _ts_s during replay MUST NOT wipe active entries or consume matches
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "6", "_ts_s": t0 + 1003, "tag": "replay-open"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "777", "tag": "omitted-ts-open"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "778", "_ts_s": 253402300800, "tag": "y10k-ts-open"},
+        {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "6", "_ts_s": t0 + 1004, "tag": "replay-de"},
+        # 5c. Negative-age dial_error (< open_ts - 15s) MUST NOT claim newer active open
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "7", "_ts_s": t0 + 1010, "tag": "neg-open"},
+        {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "7", "_ts_s": t0 + 500, "tag": "neg-stale-de"},
+        {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "7", "_ts_s": t0 + 1012, "tag": "neg-valid-de"},
+        # 6. Post-startup-grace reverse-order early_conns: within 15s emits BOTH; outside 15s emits ONLY text_open
         {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "3", "_ts_s": t0 + 1005, "tag": "early-sc"},
         {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "3", "_ts_s": t0 + 1010, "tag": "early-to"},
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "8", "_ts_s": t0 + 1010, "tag": "early-exp-sc"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "8", "_ts_s": t0 + 1030, "tag": "early-exp-to"},
         # 7. Post-startup-grace unbacked countable structured_conn (no text_open ever arrives) -> stays in early_conns, emits nothing
         {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "4", "_ts_s": t0 + 1020, "tag": "unbacked-postgrace-sc"},
         # Sentinel event at the end so we know Vector finished processing all prior events
-        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_ts_s": t0 + 1030, "tag": "sentinel-end"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_ts_s": t0 + 1035, "tag": "sentinel-end"},
     ]
     in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
 
@@ -2501,8 +2537,16 @@ def test_dial_err_corr_state_machine_and_restart_isolation(tmp_path: Path) -> No
         ("open2", "text_open"),
         ("de2-first", "text_dial_error"),
         ("stale-open", "text_open"),
+        ("post-stale-to", "text_open"),
+        ("replay-open", "text_open"),
+        ("omitted-ts-open", "text_open"),
+        ("y10k-ts-open", "text_open"),
+        ("replay-de", "text_dial_error"),
+        ("neg-open", "text_open"),
+        ("neg-valid-de", "text_dial_error"),
         ("early-to", "text_open"),
         ("early-to", "native_open"),
+        ("early-exp-to", "text_open"),
         ("sentinel-end", "text_open"),
     ], f"unexpected dial_err_corr transitions: {emitted}"
 
@@ -2514,18 +2558,37 @@ def test_outbound_mask_parse_hb_and_obs_hb_emit_validation() -> None:
     hb_mod = _load_hb_emit()
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    # 1. mask.vrl rejects out-of-window timestamps and non-hypervisor kfw/guest streams
+    # 1. mask.vrl rejects out-of-window timestamps (past, future, year-10000) and enforces per-class allowlists
+    future_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 200_000))
     mask_rows = [
         {"stream": "conn", "_time": "+10000-01-01T00:00:00.000000Z", "_msg": "bad-y10k"},
         {"stream": "conn", "_time": "1970-01-01T00:00:00.000001Z", "_msg": "bad-1970"},
-        {"stream": "kfw", "_time": now_iso, "_msg": "bad-kfw-on-cos"},
+        {"stream": "conn", "_time": future_iso, "_msg": "bad-future"},
+        {"stream": "kfw", "_time": now_iso, "_msg": "bad-kfw"},
         {"stream": "conn", "_time": now_iso, "_msg": "ok-conn"},
     ]
     mask_out = _run_vrl("mask.vrl", mask_rows)
     assert mask_out[0]["_outbound_reject_reason"] == "out_of_window", mask_out[0]
     assert mask_out[1]["_outbound_reject_reason"] == "out_of_window", mask_out[1]
-    assert mask_out[2]["_outbound_reject_reason"] == "disallowed_stream", mask_out[2]
-    assert "_outbound_reject_reason" not in mask_out[3], mask_out[3]
+    assert mask_out[2]["_outbound_reject_reason"] == "out_of_window", mask_out[2]
+    assert mask_out[3]["_outbound_reject_reason"] == "disallowed_stream", mask_out[3]
+    assert "_outbound_reject_reason" not in mask_out[4], mask_out[4]
+
+    # Verify tightened per-class allowlists explicitly across desk, hypervisor, and unknown class
+    for cls, exp_kfw_rej, exp_conn_rej in (("desk", True, False), ("hypervisor", False, False), ("unknown-class", True, True)):
+        env_cls = {**os.environ, "OBS_CLASS": cls, "OBS_RETENTION_PERIOD_SEC": "47520000"}
+        cp = subprocess.run(
+            ["vector", "vrl", "--program", str(HERE / "vector" / "mask.vrl")],
+            input=json.dumps({"stream": "kfw", "_time": now_iso, "_msg": "k"}) + "\n" + json.dumps({"stream": "conn", "_time": now_iso, "_msg": "c"}) + "\n",
+            env=env_cls,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        cls_rows = [json.loads(ln) for ln in cp.stdout.splitlines() if ln.strip()]
+        assert (cls_rows[0].get("_outbound_reject_reason") == "disallowed_stream") is exp_kfw_rej, (cls, cls_rows[0])
+        assert (cls_rows[1].get("_outbound_reject_reason") == "disallowed_stream") is exp_conn_rej, (cls, cls_rows[1])
 
     # 2. parse_hb.vrl rejects bad schema_v, impossible calendar date, negative U17 counters,
     #    duplicate input sources, empty fallback list, and clears clock_synced on bad offset

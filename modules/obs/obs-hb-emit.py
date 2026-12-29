@@ -157,7 +157,7 @@ def read_checkpoint_cursor_utc(ckpt_path: Path) -> tuple[str | None, str | None]
         cursor_text = ckpt_path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return None, None
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return None, f"ckpt_read:{type(exc).__name__}"
     if not cursor_text:
         return None, "ckpt_empty"

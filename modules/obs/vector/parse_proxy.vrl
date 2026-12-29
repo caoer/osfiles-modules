@@ -60,7 +60,8 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
   tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
   tag_balanced_brackets_re = r'^[^\[\]]*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\][^\[\]]*)*$'
   pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system/sw)/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
 
   raw_msg = string(.message) ?? ""
   # Limit ANSI SGR stripping strictly to recognized leading logger prefix/level and
@@ -1014,7 +1015,8 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
                 ev.profile = string!(pm.profile)
               }
             }
-            if match(ppath, pp_bad_re) || match(replace(replace(ppath, r' \(deleted\)$', ""), r'/+', "/"), pp_bin_arg_re) {
+            ppath_norm = replace(replace(ppath, r' \(deleted\)$', ""), r'/{2,}', "/")
+            if match(ppath, pp_bad_re) || match(ppath_norm, pp_bin_arg_re) || match(ppath_norm, pp_dot_seg_re) {
               ev.partial = true
             } else {
               ev.process_path = ppath
@@ -1046,7 +1048,8 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
                   ev.profile = string!(pm.profile)
                 }
               }
-              if match(ppath, pp_bad_re) || match(replace(replace(ppath, r' \(deleted\)$', ""), r'/+', "/"), pp_bin_arg_re) {
+              ppath_norm = replace(replace(ppath, r' \(deleted\)$', ""), r'/{2,}', "/")
+            if match(ppath, pp_bad_re) || match(ppath_norm, pp_bin_arg_re) || match(ppath_norm, pp_dot_seg_re) {
                 ev.partial = true
               } else {
                 ev.process_path = ppath

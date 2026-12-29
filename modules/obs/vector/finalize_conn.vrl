@@ -103,7 +103,8 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
     pp_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
     pp_ctrl_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/)'
     pp_ext_re = r'(?i)\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$)'
-    pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system/sw)/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+    pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+    pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
     cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
     cg_bad_structured_re = r'(?i)(?:://|[#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
 
@@ -158,14 +159,14 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
         # structured modes stay symmetric. Strip at most one remaining literal ` (deleted)`
         # BEFORE `?` expansion for `pp_bin_arg_re` so `/usr/bin/python3?(deleted)` cannot bypass it.
         cand_pp = if is_structured { raw_pp } else { strip_whitespace(raw_pp) }
-        cand_nodel = replace(replace(cand_pp, r' \(deleted\)$', ""), r'/+', "/")
+        cand_nodel = replace(replace(cand_pp, r' \(deleted\)$', ""), r'/{2,}', "/")
         cand_q_spaced = if is_structured { replace(cand_pp, r'\?', " ") } else { cand_pp }
         cand_nodel_q_spaced = if is_structured { replace(cand_nodel, r'\?', " ") } else { cand_nodel }
         pp_shape_bad = if is_structured {
-          match(cand_pp, pp_bad_structured_re) || match(cand_pp, pp_ext_re) || match(cand_nodel, pp_bin_arg_re) ||
-          match(cand_q_spaced, pp_ctrl_bad_structured_re) || match(cand_q_spaced, pp_ext_re) || match(cand_nodel_q_spaced, pp_bin_arg_re)
+          match(cand_pp, pp_bad_structured_re) || match(cand_pp, pp_ext_re) || match(cand_nodel, pp_bin_arg_re) || match(cand_nodel, pp_dot_seg_re) ||
+          match(cand_q_spaced, pp_ctrl_bad_structured_re) || match(cand_q_spaced, pp_ext_re) || match(cand_nodel_q_spaced, pp_bin_arg_re) || match(cand_nodel_q_spaced, pp_dot_seg_re)
         } else {
-          match(cand_pp, pp_bad_re) || match(cand_pp, pp_ext_re) || match(cand_nodel, pp_bin_arg_re)
+          match(cand_pp, pp_bad_re) || match(cand_pp, pp_ext_re) || match(cand_nodel, pp_bin_arg_re) || match(cand_nodel, pp_dot_seg_re)
         }
         pp_invalid = !starts_with(cand_pp, "/") || match(cand_pp, r'[\x00-\x1f\x7f\t\r\n]') || pp_shape_bad
         if pp_invalid {

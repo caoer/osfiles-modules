@@ -86,7 +86,7 @@ boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
 
 raw_inv = string(._SYSTEMD_INVOCATION_ID) ?? ""
 raw_pid = string(._PID) ?? ""
-inv_id = if raw_inv != "" { raw_inv } else if raw_pid != "" { "pid:" + raw_pid } else { "" }
+inv_id = if raw_inv != "" { raw_inv } else if raw_pid != "" { boot_id + ":pid:" + raw_pid } else { "" }
 
 fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]|[a-z][a-z0-9-]*[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z]|[a-z0-9][a-z0-9-]*[a-z][a-z0-9-]*[a-z0-9])$'
 single_label_re = r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
@@ -277,14 +277,15 @@ if ident == conn_log_ident {
           # valid spaced executable paths such as `/Applications/Google Chrome.app/...` or `/opt/Client - Beta/...`.
           pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
           pp_ctrl_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system/sw)/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+          pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
           # Strip at most one remaining literal ` (deleted)` BEFORE control-byte expansion and collapse
           # repeated slashes so a legitimate `/bin/app (deleted) (deleted)` -> `/bin/app (deleted)` passes
-          # while `/usr/bin/python3\x01(deleted)` and `//usr/bin/curl arg` are caught by `pp_bin_arg_re`.
-          pp_nodel = replace(replace(pp, r' \(deleted\)$', ""), r'/+', "/")
+          # while `/usr/bin/python3\x01(deleted)`, `//usr/bin/curl arg`, and `/usr/./bin/curl arg` are caught.
+          pp_nodel = replace(replace(pp, r' \(deleted\)$', ""), r'/{2,}', "/")
           pp_ctrl_spaced = replace(pp, r'[\x00-\x1f\x7f]', " ")
           pp_nodel_ctrl_spaced = replace(pp_nodel, r'[\x00-\x1f\x7f]', " ")
-          if !starts_with(pp, "/") || match(pp, r'\x00') || match(pp, pp_bad_re) || match(pp_nodel, pp_bin_arg_re) || match(pp_ctrl_spaced, pp_ctrl_bad_re) || match(pp_nodel_ctrl_spaced, pp_bin_arg_re) {
+          if !starts_with(pp, "/") || match(pp, r'\x00') || match(pp, pp_bad_re) || match(pp_nodel, pp_bin_arg_re) || match(pp_nodel, pp_dot_seg_re) || match(pp_ctrl_spaced, pp_ctrl_bad_re) || match(pp_nodel_ctrl_spaced, pp_bin_arg_re) || match(pp_nodel_ctrl_spaced, pp_dot_seg_re) {
             ev.partial = true
           } else if !match(pp, r'[\x01-\x1f\x7f]') {
             ev.process_path = pp
@@ -652,8 +653,9 @@ if ident == conn_log_ident {
             }
             if rt_err == null && rt_us > 0 {
               _, open_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
-              if open_ts_err == null {
-                out_open._ts_s = to_int(rt_us / 1000000)
+              open_ts_s = to_int(rt_us / 1000000)
+              if open_ts_err == null && open_ts_s >= 946684800 && open_ts_s <= 4102444800 {
+                out_open._ts_s = open_ts_s
               }
             }
             . = out_open
@@ -746,8 +748,9 @@ if ident == conn_log_ident {
         }
         if rt_err == null && rt_us > 0 {
           _, de_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
-          if de_ts_err == null {
-            out_de._ts_s = to_int(rt_us / 1000000)
+          de_ts_s = to_int(rt_us / 1000000)
+          if de_ts_err == null && de_ts_s >= 946684800 && de_ts_s <= 4102444800 {
+            out_de._ts_s = de_ts_s
           }
         }
         . = out_de
@@ -790,8 +793,9 @@ if ident == conn_log_ident {
         }
         if rt_err == null && rt_us > 0 {
           _, lp_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
-          if lp_ts_err == null {
-            out_lp._ts_s = to_int(rt_us / 1000000)
+          lp_ts_s = to_int(rt_us / 1000000)
+          if lp_ts_err == null && lp_ts_s >= 946684800 && lp_ts_s <= 4102444800 {
+            out_lp._ts_s = lp_ts_s
           }
         }
         . = out_lp

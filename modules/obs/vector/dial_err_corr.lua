@@ -55,6 +55,9 @@ local TTL_S = 900
 local EARLY_CONN_TTL_S = 15
 local SETTLED_TTL_S = 15
 
+local MIN_VALID_TS_S = 1
+local MAX_VALID_TS_S = 4102444800
+
 local buckets = {}
 local bucket_count = 0
 local overflow_last_evict_ts = nil
@@ -181,6 +184,11 @@ local function emit_copy(event, corr_emit, emit)
   emit({ log = copy })
 end
 
+local function active_within_ttl(now_s, open_ts)
+  local dt = now_s - open_ts
+  return dt >= -EARLY_CONN_TTL_S and dt <= TTL_S
+end
+
 function process(event, emit)
   local log = event.log
   if not log then
@@ -200,7 +208,18 @@ function process(event, emit)
   if has_cid and type(inv) == "string" and inv ~= "" then
     key = inv .. "|" .. cid
   end
-  local ts_s = tonumber(log._ts_s) or os.time()
+  local raw_ts = tonumber(log._ts_s)
+  local ts_valid = raw_ts ~= nil and raw_ts >= MIN_VALID_TS_S and raw_ts <= MAX_VALID_TS_S
+  if not ts_valid then
+    -- Never substitute wall-clock os.time() or advance grace/pruning on missing
+    -- or out-of-range timestamps (protects historical journal replay and active tables).
+    if kind == "text_open" then
+      log._corr_emit = "text_open"
+      emit(event)
+    end
+    return
+  end
+  local ts_s = raw_ts
 
   if first_ts_s == nil then
     first_ts_s = ts_s
@@ -254,7 +273,11 @@ function process(event, emit)
       end
     end
     local existing = b.entries.map[key]
-    local is_dup = existing ~= nil and (ts_s - existing.ts_s) <= TTL_S
+    if existing and (ts_s - existing.ts_s) < -EARLY_CONN_TTL_S then
+      -- Excessively old out-of-order open must not overwrite a newer active entry.
+      return
+    end
+    local is_dup = existing ~= nil and active_within_ttl(ts_s, existing.ts_s)
     lru_upsert(b.entries, key, ts_s)
     prune_entries(b, ts_s)
     prune_early(b, ts_s)
@@ -272,14 +295,20 @@ function process(event, emit)
       local existing = b.entries.map[key]
       if existing then
         local open_ts = existing.ts_s
-        lru_remove(b.entries, existing)
-        if (ts_s - open_ts) <= TTL_S then
+        if active_within_ttl(ts_s, open_ts) then
+          lru_remove(b.entries, existing)
           lru_upsert(b.settled, key, ts_s)
           prune_settled(b, ts_s)
           log._corr_emit = "native_open"
           emit(event)
           return
+        elseif (ts_s - open_ts) > TTL_S then
+          -- Expired entry: evict without consuming capacity credits or polluting early_conns.
+          lru_remove(b.entries, existing)
+          return
         end
+        -- Stale backward native event (< -EARLY_CONN_TTL_S): keep newer active open intact.
+        return
       end
     end
 
@@ -347,12 +376,14 @@ function process(event, emit)
       return
     end
     local open_ts = existing.ts_s
-    lru_remove(b.entries, existing)
-    if (ts_s - open_ts) <= TTL_S then
+    if active_within_ttl(ts_s, open_ts) then
+      lru_remove(b.entries, existing)
       lru_upsert(b.settled, key, ts_s)
       prune_settled(b, ts_s)
       log._corr_emit = "text_dial_error"
       emit(event)
+    elseif (ts_s - open_ts) > TTL_S then
+      lru_remove(b.entries, existing)
     end
     return
   end

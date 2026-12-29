@@ -46,7 +46,6 @@ let
   allProxyUnits = lib.unique rawProxyUnits;
   hasProxy = cfg.enableProxy && allProxyUnits != [ ];
   effectiveProxyUnits = lib.optionals hasProxy allProxyUnits;
-  uniqueProxyUnits = !hasProxy || builtins.length rawProxyUnits == builtins.length allProxyUnits;
   multiProxy = hasProxy && builtins.length effectiveProxyUnits > 1;
   hasProxyNs = hasProxy && cfg.proxyJournalNamespace != null;
   canaryEnabled = hasProxy && cfg.canary.enable;
@@ -76,10 +75,6 @@ let
     {
       assertion = validConnLogIdent;
       message = "osf.obs.shipper.proxyConnLogIdentifier must match [a-zA-Z0-9._-]+ (got: '${connLogIdent}').";
-    }
-    {
-      assertion = uniqueProxyUnits;
-      message = "osf.obs.shipper proxyUnit/extraProxyUnits contains duplicate normalized unit(s) (${lib.concatStringsSep ", " rawProxyUnits}); declare each unit once.";
     }
     {
       assertion = collidingProxySources == [ ];
@@ -750,8 +745,10 @@ let
 
   # Vector >= 0.58 accepts flush_period_secs = 0 to disable set expiry;
   # Vector 0.57 rejects 0 ("Flush period for sets must be greater or equal to 1 secs").
+  # Fail closed to a 365-day ceiling when package.version is absent (e.g. wrapper derivations)
+  # so Vector 0.57 never fails startup and idle counters do not reset after 24h.
   promFlushPeriodSecs =
-    if lib.versionAtLeast ((cfg.package or pkgs.vector).version or "0.58.0") "0.58.0" then 0 else 86400;
+    if lib.versionAtLeast ((cfg.package or pkgs.vector).version or "0.0.0") "0.58.0" then 0 else 31536000;
 
   vectorSettings = {
     data_dir = cfg.dataDir;
