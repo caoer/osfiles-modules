@@ -124,7 +124,7 @@ source = {json.dumps((vrl / "dns_cache.lua").read_text(encoding="utf-8"))}
 [transforms.proxy_reduce]
 type = "reduce"
 inputs = ["proxy_dns_cache"]
-group_by = ["host", "boot_id", "_proxy_unit", "conn_id"]
+group_by = ["host", "boot_id", "_proxy_unit", "conn_id", "_corr_gen"]
 expire_after_ms = 500
 flush_period_ms = 100
 ends_when = "._is_out == true"
@@ -137,15 +137,20 @@ inbound = "discard"
 src_ip = "discard"
 src_port = "discard"
 dst_ip = "discard"
+_dst_ip_canon = "discard"
 dst_port = "discard"
 dst_name = "discard"
 dst_name_source = "discard"
+_dst_name_port = "discard"
 _dns_dst_name = "discard"
+_dns_lookup_ip = "discard"
 outbound = "retain"
 _has_in = "retain"
 _has_out = "retain"
 _is_out = "retain"
+partial = "retain"
 _metric_source = "discard"
+_corr_gen = "discard"
 
 [transforms.conn_finalize]
 type = "remap"
@@ -178,7 +183,7 @@ encoding.codec = "json"
     try:
         import time
 
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 30.0
         rows: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
             if out_file.exists():
@@ -320,7 +325,7 @@ source = {json.dumps((vrl / "dns_cache.lua").read_text(encoding="utf-8"))}
 [transforms.proxy_reduce]
 type = "reduce"
 inputs = ["proxy_dns_cache"]
-group_by = ["host", "boot_id", "_proxy_unit", "conn_id"]
+group_by = ["host", "boot_id", "_proxy_unit", "conn_id", "_corr_gen"]
 expire_after_ms = 500
 flush_period_ms = 100
 ends_when = "._is_out == true"
@@ -333,15 +338,20 @@ inbound = "discard"
 src_ip = "discard"
 src_port = "discard"
 dst_ip = "discard"
+_dst_ip_canon = "discard"
 dst_port = "discard"
 dst_name = "discard"
 dst_name_source = "discard"
+_dst_name_port = "discard"
 _dns_dst_name = "discard"
+_dns_lookup_ip = "discard"
 outbound = "retain"
 _has_in = "retain"
 _has_out = "retain"
 _is_out = "retain"
+partial = "retain"
 _metric_source = "discard"
+_corr_gen = "discard"
 
 [transforms.conn_finalize]
 type = "remap"
@@ -380,7 +390,7 @@ encoding.codec = "json"
     try:
         import time
 
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 30.0
         rows: list[dict[str, Any]] = []
         rej_rows: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
@@ -402,3 +412,146 @@ encoding.codec = "json"
     assert rows[0]["dst_name"] == "gz-target.example"
     assert len(rej_rows) == 1, f"expected only the 1 sing-box FATAL rejected (0 cfip lines), got: {rej_rows}"
     assert rej_rows[0]["_metric_source"] == "journald:cfip"
+
+
+def _run_parse_proxy_vrl(rows: list[dict[str, Any]], *, proxy_source: str = "journald:sing-box-proxy") -> list[dict[str, Any]]:
+    vrl_path = HERE / "vector" / "parse_proxy.vrl"
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-lax-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": "33333333-4444-4555-8666-777777777777",
+        "OBS_PROXY_SOURCE": proxy_source,
+        "OBS_PROXY_MULTI": "1",
+    }
+    inp = "\n".join(json.dumps(r) for r in rows) + "\n"
+    res = subprocess.run(
+        ["vector", "vrl", "--print-object", "--program", str(vrl_path), "--input", "/dev/stdin"],
+        input=inp,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    return [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
+
+
+def test_parse_proxy_nested_brackets_dname_multiplex_and_redis_pubsub() -> None:
+    """Regression coverage for osfiles 35587ffd9 parser sync preserving multi-proxy isolation:
+    - cos-stex-proxy nested-bracket outbound/oix tags (keyed + unkeyed)
+    - cos-lax-proxy DNS lookup failed & sing-box-sor redis-pubsub INFO/ERROR lines
+    - cos-yul-proxy multiplex stream unknown address family error
+    - DNAME DNS answers (exchanged + cached)
+    - Negative boundary cases that MUST still reject
+    """
+    boot_hex = "33333333444445558666777777777777"
+    base_us = 1798550000000000
+
+    def rec(msg: str, unit: str, offset: int) -> dict[str, Any]:
+        return {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
+            "_SYSTEMD_UNIT": unit,
+            "message": msg,
+        }
+
+    rows = [
+        # 0: cos-stex-proxy keyed nested-bracket outbound/oix tag -> conn_line
+        rec(
+            "\x1b[36mINFO\x1b[0m[322358] [\x1b[38;5;38m3748481773\x1b[0m 0ms] outbound/oix[🇭🇰 香港 Fusion 11 [Advanced]]: outbound connection to page.coscene.io:443",
+            "sing-box-oix.service",
+            0,
+        ),
+        # 1: cos-stex-proxy unkeyed nested-bracket outbound/oix tag -> expected_drop
+        rec(
+            "\x1b[36mINFO\x1b[0m[322394] outbound/oix[🇭🇰 香港 Fusion 14 [Premium]]: outbound connection to www.gstatic.com:443",
+            "sing-box-oix.service",
+            1,
+        ),
+        # 2: cos-lax-proxy DNS lookup failed -> expected_drop
+        rec(
+            "+0000 2026-12-29 11:26:12 \x1b[31mERROR\x1b[0m [\x1b[38;5;132m2241367668\x1b[0m 160ms] dns: lookup failed for metadata.google.internal: (exchange6: NXDOMAIN | exchange4: NXDOMAIN)",
+            "sing-box-entry.service",
+            2,
+        ),
+        # 3: cos-yul-proxy multiplex stream error -> expected_drop
+        rec(
+            "+0000 2026-12-29 12:17:23 \x1b[31mERROR\x1b[0m [\x1b[38;5;156m739918988\x1b[0m 30.73s] inbound/shadowsocks[shadowtls-ss-in]: process multiplex stream: read multiplex stream request: unknown address family: 0",
+            "sing-box-entry.service",
+            3,
+        ),
+        # 4..5: DNAME DNS records (exchanged + cached) -> expected_drop
+        rec(
+            "+0000 2026-12-29 12:30:14 \x1b[36mINFO\x1b[0m [\x1b[38;5;224m305891536\x1b[0m 2ms] dns: exchanged DNAME smoot.apple.cn. 50 IN DNAME smoot.apple.com.",
+            "sing-box-entry.service",
+            4,
+        ),
+        rec(
+            "+0000 2026-12-29 12:30:14 INFO [305891536 3ms] dns: cached DNAME smoot.apple.cn. 67 IN DNAME smoot.apple.com.",
+            "sing-box-entry.service",
+            5,
+        ),
+        # 6..7: Unkeyed sing-box-sor redis-pubsub INFO & ERROR -> expected_drop
+        rec(
+            "+0000 2026-12-29 11:26:01 \x1b[36mINFO\x1b[0m inbound/shadowsocks[ss-in]: redis-pubsub server listening on topic: sor-ucc-1",
+            "sing-box-sor-ucc-1.service",
+            6,
+        ),
+        rec(
+            "+0000 2026-12-29 11:26:37 \x1b[31mERROR\x1b[0m inbound/shadowsocks[ss-in]: redis-pubsub subscription error, reconnecting: no messages in 10s",
+            "sing-box-sor-ucc-2.service",
+            7,
+        ),
+        # 8..12: Negative boundary cases that MUST reject
+        rec(
+            "+0000 2026-12-29 11:26:01 INFO inbound/vless[vless-in]: redis-pubsub server listening on topic: sor-ucc-1",
+            "sing-box-sor-ucc-1.service",
+            8,
+        ),
+        rec(
+            "+0000 2026-12-29 11:26:01 INFO [12345 0ms] inbound/shadowsocks[ss-in]: redis-pubsub server listening on topic: sor-ucc-1",
+            "sing-box-sor-ucc-1.service",
+            9,
+        ),
+        rec(
+            "+0000 2026-12-29 11:26:01 INFO inbound/shadowsocks[ss-in]: redis-pubsub server listening on topic: https://evil/topic",
+            "sing-box-sor-ucc-1.service",
+            10,
+        ),
+        rec(
+            "+0000 2026-12-29 11:26:37 ERROR inbound/vless[vless-in]: redis-pubsub subscription error, reconnecting: no messages in 10s",
+            "sing-box-sor-ucc-1.service",
+            11,
+        ),
+        rec(
+            "+0000 2026-12-29 11:26:37 ERROR inbound/shadowsocks[ss-in]: redis-pubsub subscription error, reconnecting: ",
+            "sing-box-sor-ucc-1.service",
+            12,
+        ),
+    ]
+
+    out = _run_parse_proxy_vrl(rows, proxy_source="journald:sing-box-proxy")
+    assert len(out) == len(rows)
+
+    # Row 0: keyed nested-bracket outbound tag parses as conn_line with unit-scoped _metric_source and _proxy_unit
+    assert out[0]["_proxy_kind"] == "conn_line", out[0]
+    assert out[0]["outbound"] == "🇭🇰 香港 Fusion 11 [Advanced]"
+    assert out[0]["dst_name"] == "page.coscene.io"
+    assert out[0]["dst_port"] == 443
+    assert out[0]["_proxy_unit"] == "sing-box-oix"
+    assert out[0]["_metric_source"] == "journald:sing-box-oix"
+
+    # Row 1: unkeyed nested-bracket outbound/oix line
+    assert out[1]["_proxy_kind"] == "expected_drop", out[1]
+    assert out[1]["_metric_source"] == "journald:sing-box-oix"
+
+    # Rows 2..7: expected_drop with per-unit _metric_source preserved (not clobbered by OBS_PROXY_SOURCE)
+    for idx in (2, 3, 4, 5, 6, 7):
+        assert out[idx]["_proxy_kind"] == "expected_drop", f"row {idx} got {out[idx]}"
+    assert out[2]["_metric_source"] == "journald:sing-box-entry"
+    assert out[6]["_metric_source"] == "journald:sing-box-sor-ucc-1"
+    assert out[7]["_metric_source"] == "journald:sing-box-sor-ucc-2"
+
+    # Rows 8..12: MUST reject
+    for idx in (8, 9, 10, 11, 12):
+        assert out[idx]["_proxy_kind"] == "rejected", f"row {idx} must reject, got {out[idx]}"

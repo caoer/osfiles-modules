@@ -383,6 +383,7 @@ let
         "_inv_id"
         "conn_id"
         "_open_ts_us"
+        "_corr_gen"
       ];
       expire_after_ms = cfg.reduceExpireMs;
       flush_period_ms = 250;
@@ -398,12 +399,16 @@ let
         src_ip = "discard";
         src_port = "discard";
         dst_ip = "discard";
+        _dst_ip_canon = "discard";
         dst_port = "discard";
         dst_name = "discard";
         dst_name_source = "discard";
+        _dst_name_port = "discard";
         _dns_dst_name = "discard";
+        _dns_lookup_ip = "discard";
         process_path = "retain";
         os_user = "retain";
+        _standalone_os_user = "retain";
         profile = "retain";
         outbound = "retain";
         _has_in = "retain";
@@ -414,7 +419,9 @@ let
         _is_packet_out = "retain";
         _has_proc = "retain";
         _is_out = "retain";
+        partial = "retain";
         _metric_source = "discard";
+        _corr_gen = "discard";
       };
     };
   }

@@ -140,9 +140,11 @@ if rt_err != null || rt_us <= 0 {
         . = {
           "_proxy_kind": "dns_answer",
           "_metric_source": source_label,
+          "boot_id": boot_id,
           "_dns_ip": ip_str,
           "_dns_fqdn": fqdn,
           "_dns_ttl": ttl_clamped,
+          "_dns_ts_us": rt_us,
           "_dns_ts_s": ts_secs,
         }
       } else {
@@ -151,7 +153,7 @@ if rt_err != null || rt_us <= 0 {
           "_metric_source": source_label,
         }
       }
-    } else if match(raw_msg, r'dns:\s+(?:exchanged|cached)\s+(?:OPT|CNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY)\b') ||
+    } else if match(raw_msg, r'dns:\s+(?:exchanged|cached)\s+(?:OPT|CNAME|DNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY)\b') ||
               match(raw_msg, r'inbound DNS packet from\s+') ||
               match(raw_msg, r'sing-box started\b') {
       . = {
@@ -170,3 +172,4 @@ if rt_err != null || rt_us <= 0 {
 if ._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer" {
   ._proxy_unit = unit_base
 }
+.

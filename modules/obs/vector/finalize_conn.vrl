@@ -8,9 +8,9 @@
 # wrapper conn_ids whose inner proxied connection carries its own conn_id)
 # are dropped cleanly with `_drop_event = true`.
 
+del(._corr_gen)
 is_structured = (string(.conn_origin) ?? "") == "structured"
 has_in = bool(._has_in) ?? false
-has_in_from = (bool(._has_in_from) ?? false) || (bool(._is_in_from) ?? false)
 has_in_to = (bool(._has_in_to) ?? false) || (bool(._is_in_to) ?? false)
 has_packet_open = (bool(._has_packet_open) ?? false) || (bool(._is_packet_open) ?? false)
 has_out = bool(._has_out) ?? false
@@ -28,20 +28,57 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
   open_ts_us = string(._open_ts_us) ?? ""
 
   dst_ip = string(.dst_ip) ?? ""
+  dst_ip_canon = string(._dst_ip_canon) ?? downcase(dst_ip)
   dst_name_raw = string(.dst_name) ?? ""
+  dst_name_port = parse_int(string(._dst_name_port) ?? "", base: 10) ?? 0
   dns_dst_name = string(._dns_dst_name) ?? ""
+  dns_lookup_ip = string(._dns_lookup_ip) ?? ""
   dst_port = int(.dst_port) ?? 0
 
-  # Resolve dst_name and dst_name_source (contract § 4.1, § 5.2).
-  fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.[a-z0-9-]*[a-z][a-z0-9-]*$'
+  # Resolve dst_name and dst_name_source (contract § 4.1, § 5.2; RFC 1035 lengths).
+  # DNS enrichment is accepted only when its lookup IP equals the selected destination IP
+  # so cross-fragment reduction never attaches another IP's DNS name to `dst_ip`.
+  # Similarly, reject a reduced `dst_name` whose originating `_dst_name_port` disagrees
+  # with the selected opening `dst_port` (mark partial instead of fabricating a pair).
+  fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]|[a-z][a-z0-9-]*[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z]|[a-z0-9][a-z0-9-]*[a-z][a-z0-9-]*[a-z0-9])$'
   dst_name = ""
   dst_name_source = "none"
-  if dst_name_raw != "" && match(dst_name_raw, fqdn_re) {
+  is_sentinel = dst_name_raw == "invalid.invalid"
+  raw_dns_src = string(.dst_name_source) ?? ""
+  claimed_dns_name = string(._claimed_dns_name) ?? ""
+  dst_name_port_mismatch = !is_structured && dst_name_raw != "" && dst_name_port > 0 && dst_port > 0 && dst_name_port != dst_port
+  dns_ip_match = dst_ip != "" && dns_lookup_ip != "" && (dns_lookup_ip == dst_ip_canon || downcase(dns_lookup_ip) == downcase(dst_ip))
+  dns_cache_valid = dns_ip_match && dns_dst_name != "" && dns_dst_name != "invalid.invalid" && length(dns_dst_name) <= 253 && !match(dns_dst_name, r'[a-z0-9-]{64}') && !is_ipv4(dns_dst_name) && !is_ipv6(dns_dst_name) && match(dns_dst_name, fqdn_re)
+  dns_claim_unverified = false
+  if raw_dns_src == "dns" {
+    # Per contract §§ 4.1 and 5.2, `dst_name_source = "dns"` is reserved strictly for
+    # shipper DNS cache evidence (matching `dst_ip` + in-TTL lookup).
+    if dns_cache_valid {
+      dst_name = dns_dst_name
+      dst_name_source = "dns"
+      if dst_name_raw != "" && dst_name_raw != dns_dst_name {
+        dns_claim_unverified = true
+      }
+    } else {
+      dns_claim_unverified = true
+    }
+  } else if !dst_name_port_mismatch && dst_name_raw != "" && !is_sentinel && length(dst_name_raw) <= 253 && !match(dst_name_raw, r'[a-z0-9-]{64}') && !is_ipv4(dst_name_raw) && !is_ipv6(dst_name_raw) && match(dst_name_raw, fqdn_re) {
     dst_name = dst_name_raw
-    dst_name_source = if (string(.dst_name_source) ?? "") == "dns" { "dns" } else { "sniff" }
-  } else if dns_dst_name != "" && match(dns_dst_name, fqdn_re) {
+    dst_name_source = "sniff"
+  } else if dns_cache_valid {
     dst_name = dns_dst_name
     dst_name_source = "dns"
+    if claimed_dns_name != "" && claimed_dns_name != dns_dst_name {
+      dns_claim_unverified = true
+    }
+  } else {
+    if claimed_dns_name != "" {
+      dns_claim_unverified = true
+    }
+    if is_structured && is_sentinel && dst_ip == "" {
+      dst_name = "invalid.invalid"
+      dst_name_source = "none"
+    }
   }
 
   # Must have valid conn_id, timestamp, port, and at least one of dst_ip or dst_name.
@@ -49,7 +86,7 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
   # connection` / `inbound UoT packet connection` paired with `outbound packet
   # connection` without a single target) have no per-connection destination in
   # pre-U17 sing-box logs and are dropped cleanly; any other missing-destination
-  # connection is surfaced as rejected (never silently dropped; review F23b / P1 #4).
+  # connection is surfaced as rejected (never silently dropped).
   if !is_structured && has_packet_open && !has_in_to && is_packet_out && conn_id != "" && time_utc != "" && open_ts_us != "" && dst_port == 0 && dst_ip == "" && dst_name == "" {
     . = { "_drop_event": true }
   } else if conn_id == "" || time_utc == "" || open_ts_us == "" || dst_port < 1 || dst_port > 65535 || (dst_ip == "" && dst_name == "") {
@@ -58,85 +95,166 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
       "_metric_source": "internal:conn_finalize",
     }
   } else {
+    tag_url_re = r'(?i)(?:[/?#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
+    # On structured events, control bytes in optional attribution fields were already sanitized to `?`
+    # after URL-shape screening in parse_proxy_structured.vrl; keep screening `/#\` and URL schemes here.
+    user_url_structured_re = r'(?i)(?:[/#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
+    pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
+    pp_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
+    pp_ctrl_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/)'
+    pp_ext_re = r'(?i)\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$)'
+    pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin)/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+    cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+    cg_bad_structured_re = r'(?i)(?:://|[#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+
     inbound = string(.inbound) ?? ""
     outbound = string(.outbound) ?? ""
-    if inbound == "" { inbound = "unknown" }
-    if outbound == "" { outbound = "unknown" }
+    bad_tags = (inbound != "" && (strip_whitespace(inbound) == "" || match(inbound, r'[\x00-\x1f\x7f]') || match(inbound, tag_url_re))) ||
+               (outbound != "" && (strip_whitespace(outbound) == "" || match(outbound, r'[\x00-\x1f\x7f]') || match(outbound, tag_url_re)))
 
-    partial = if is_structured {
-      bool(.partial) ?? false
-    } else {
-      (!has_in) || (!has_out) || (inbound == "tun-in" && !has_proc)
-    }
-
-    proxy_unit = string(._proxy_unit) ?? ""
-    multi_proxy = (get_env_var("OBS_PROXY_MULTI") ?? "0") == "1"
-    canonical = if multi_proxy && proxy_unit != "" {
-      "v1|conn|" + host_v + "|" + boot_id + "|" + proxy_unit + "|" + conn_id + "|" + open_ts_us
-    } else {
-      "v1|conn|" + host_v + "|" + boot_id + "|" + conn_id + "|" + open_ts_us
-    }
-    event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
-
-    prof_v = string(.profile) ?? ""
-    if prof_v != "" && !match(prof_v, r'^[a-zA-Z0-9._-]+$') { prof_v = "" }
-    actor_label = if prof_v != "" {
-      prof_v
-    } else if (string(.inbound_user) ?? "") != "" {
-      string!(.inbound_user)
-    } else if (string(.os_user) ?? "") != "" {
-      string!(.os_user)
-    } else {
-      inbound
-    }
-    dst_label = if dst_name != "" { dst_name } else { dst_ip }
-    pid_suffix = if (int(.pid) ?? 0) > 0 { " pid=" + to_string(int!(.pid)) } else { "" }
-    msg = "conn " + actor_label + pid_suffix + " -> " + dst_label + ":" + to_string(dst_port) + " via " + outbound
-    if partial {
-      msg = msg + " [partial]"
-    }
-
-    conn_origin = if is_structured { "structured" } else { "reduced" }
-
-    # Build fresh allowlisted object (contract § 3 & § 4.1).
-    out = {
-      "schema_v": 1,
-      "_time": time_utc,
-      "_msg": slice!(msg, 0, 512),
-      "event_id": event_id,
-      "host": host_v,
-      "class": class_v,
-      "stream": "conn",
-      "boot_id": boot_id,
-      "conn_id": conn_id,
-      "conn_origin": conn_origin,
-      "inbound": inbound,
-      "outbound": outbound,
-      "dst_port": dst_port,
-      "dst_name_source": dst_name_source,
-      "partial": partial,
-    }
-
-    if dst_ip != "" { out.dst_ip = dst_ip }
-    if dst_name != "" { out.dst_name = dst_name }
-    raw_pp = strip_whitespace(string(.process_path) ?? "")
-    if raw_pp != "" {
-      pp_toks = split(raw_pp, r'\s+', limit: 2)
-      clean_pp = string(pp_toks[0]) ?? ""
-      if starts_with(clean_pp, "/") && !match(clean_pp, r'[\s\x00-\x1f]') {
-        out.process_path = clean_pp
+    if bad_tags {
+      . = {
+        "_conn_rejected": true,
+        "_metric_source": "internal:conn_finalize",
       }
-    }
-    if (string(.os_user) ?? "") != "" { out.os_user = string!(.os_user) }
-    if (int(.pid) ?? 0) > 0 { out.pid = int!(.pid) }
-    if (string(.cgroup) ?? "") != "" { out.cgroup = string!(.cgroup) }
-    if prof_v != "" { out.profile = prof_v }
-    if (string(.inbound_user) ?? "") != "" { out.inbound_user = string!(.inbound_user) }
-    if (string(.src_ip) ?? "") != "" { out.src_ip = string!(.src_ip) }
-    if (int(.src_port) ?? 0) >= 1 && (int(.src_port) ?? 0) <= 65535 { out.src_port = int!(.src_port) }
-    if (string(.outer_conn_id) ?? "") != "" { out.outer_conn_id = string!(.outer_conn_id) }
-    if (int(.local_port) ?? 0) >= 1 && (int(.local_port) ?? 0) <= 65535 { out.local_port = int!(.local_port) }
+    } else {
+      if inbound == "" { inbound = "unknown" }
+      if outbound == "" { outbound = "unknown" }
 
-    . = out
+      bad_attr = dst_name_port_mismatch || dns_claim_unverified
+
+      raw_iu = string(.inbound_user) ?? ""
+      iu_clean = ""
+      if raw_iu != "" {
+        iu_re = if is_structured { user_url_structured_re } else { tag_url_re }
+        if match(raw_iu, r'[\x00-\x1f\x7f]') || match(raw_iu, iu_re) {
+          bad_attr = true
+        } else {
+          iu_clean = raw_iu
+        }
+      }
+
+      raw_paired_ou = string(.os_user) ?? ""
+      raw_standalone_ou = string(._standalone_os_user) ?? ""
+      if raw_paired_ou != "" && raw_standalone_ou != "" && raw_paired_ou != raw_standalone_ou {
+        bad_attr = true
+      }
+      raw_ou = if raw_paired_ou != "" { raw_paired_ou } else { raw_standalone_ou }
+      ou_clean = ""
+      if raw_ou != "" {
+        ou_re = if is_structured { user_url_structured_re } else { tag_url_re }
+        if match(raw_ou, r'[\x00-\x1f\x7f]') || match(raw_ou, ou_re) {
+          bad_attr = true
+        } else {
+          ou_clean = raw_ou
+        }
+      }
+
+      raw_pp = string(.process_path) ?? ""
+      pp_clean = ""
+      if raw_pp != "" {
+        # Both parse_proxy.vrl and parse_proxy_structured.vrl already stripped at most one
+        # Linux trailing ` (deleted)` marker; do not strip a second time here so reduced and
+        # structured modes stay symmetric. Strip at most one remaining literal ` (deleted)`
+        # BEFORE `?` expansion for `pp_bin_arg_re` so `/usr/bin/python3?(deleted)` cannot bypass it.
+        cand_pp = if is_structured { raw_pp } else { strip_whitespace(raw_pp) }
+        cand_nodel = replace(cand_pp, r' \(deleted\)$', "")
+        cand_q_spaced = if is_structured { replace(cand_pp, r'\?', " ") } else { cand_pp }
+        cand_nodel_q_spaced = if is_structured { replace(cand_nodel, r'\?', " ") } else { cand_nodel }
+        pp_shape_bad = if is_structured {
+          match(cand_pp, pp_bad_structured_re) || match(cand_pp, pp_ext_re) || match(cand_nodel, pp_bin_arg_re) ||
+          match(cand_q_spaced, pp_ctrl_bad_structured_re) || match(cand_q_spaced, pp_ext_re) || match(cand_nodel_q_spaced, pp_bin_arg_re)
+        } else {
+          match(cand_pp, pp_bad_re) || match(cand_pp, pp_ext_re) || match(cand_nodel, pp_bin_arg_re)
+        }
+        pp_invalid = !starts_with(cand_pp, "/") || match(cand_pp, r'[\x00-\x1f\x7f\t\r\n]') || pp_shape_bad
+        if pp_invalid {
+          bad_attr = true
+        } else {
+          pp_clean = cand_pp
+        }
+      }
+
+      raw_cg = string(.cgroup) ?? ""
+      cg_clean = ""
+      if raw_cg != "" {
+        cg_re = if is_structured { cg_bad_structured_re } else { cg_bad_re }
+        cg_norm = replace(raw_cg, r'\\x[0-9a-f]{2}', "_")
+        if !starts_with(raw_cg, "/") || match(raw_cg, r'[\x00-\x1f\x7f]') || match(cg_norm, cg_re) {
+          bad_attr = true
+        } else {
+          cg_clean = raw_cg
+        }
+      }
+
+      partial = if is_structured {
+        (bool(.partial) ?? false) || bad_attr
+      } else {
+        (!has_in) || (!has_out) || (inbound == "tun-in" && !has_proc) || (bool(.partial) ?? false) || bad_attr
+      }
+
+      proxy_unit = string(._proxy_unit) ?? ""
+      multi_proxy = (get_env_var("OBS_PROXY_MULTI") ?? "0") == "1"
+      canonical = if multi_proxy && proxy_unit != "" {
+        "v1|conn|" + host_v + "|" + boot_id + "|" + proxy_unit + "|" + conn_id + "|" + open_ts_us
+      } else {
+        "v1|conn|" + host_v + "|" + boot_id + "|" + conn_id + "|" + open_ts_us
+      }
+      event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
+
+      prof_v = string(.profile) ?? ""
+      if prof_v != "" && !match(prof_v, r'^[a-z0-9][a-z0-9_-]{0,63}$') { prof_v = "" }
+      actor_label = if prof_v != "" {
+        prof_v
+      } else if iu_clean != "" {
+        iu_clean
+      } else if ou_clean != "" {
+        ou_clean
+      } else {
+        inbound
+      }
+      dst_label = if dst_name != "" { dst_name } else { dst_ip }
+      pid_suffix = if (int(.pid) ?? 0) > 0 { " pid=" + to_string(int!(.pid)) } else { "" }
+      msg = "conn " + actor_label + pid_suffix + " -> " + dst_label + ":" + to_string(dst_port) + " via " + outbound
+      if partial {
+        msg = msg + " [partial]"
+      }
+
+      conn_origin = if is_structured { "structured" } else { "reduced" }
+
+      # Build fresh allowlisted object (contract § 3 & § 4.1).
+      out = {
+        "schema_v": 1,
+        "_time": time_utc,
+        "_msg": truncate(msg, 512),
+        "event_id": event_id,
+        "host": host_v,
+        "class": class_v,
+        "stream": "conn",
+        "boot_id": boot_id,
+        "conn_id": conn_id,
+        "conn_origin": conn_origin,
+        "inbound": inbound,
+        "outbound": outbound,
+        "dst_port": dst_port,
+        "dst_name_source": dst_name_source,
+        "partial": partial,
+      }
+
+      if dst_ip != "" { out.dst_ip = dst_ip }
+      if dst_name != "" { out.dst_name = dst_name }
+      if pp_clean != "" { out.process_path = pp_clean }
+      if ou_clean != "" { out.os_user = ou_clean }
+      if (int(.pid) ?? 0) > 0 { out.pid = int!(.pid) }
+      if cg_clean != "" { out.cgroup = cg_clean }
+      if prof_v != "" { out.profile = prof_v }
+      if iu_clean != "" { out.inbound_user = iu_clean }
+      if (string(.src_ip) ?? "") != "" { out.src_ip = string!(.src_ip) }
+      if (int(.src_port) ?? 0) >= 1 && (int(.src_port) ?? 0) <= 65535 { out.src_port = int!(.src_port) }
+      if (string(.outer_conn_id) ?? "") != "" { out.outer_conn_id = string!(.outer_conn_id) }
+      if (int(.local_port) ?? 0) >= 1 && (int(.local_port) ?? 0) <= 65535 { out.local_port = int!(.local_port) }
+
+      . = out
+    }
   }
 }
