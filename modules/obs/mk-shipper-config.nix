@@ -53,11 +53,15 @@ let
     || canaryEnabled
     || (hasProxy && !hasProxyNs);
 
+  connLogIdent = cfg.connLogIdent or "sing-box-conn";
   proxyUnitStr = if hasProxy then builtins.head allProxyUnits else "";
   rawProxyUnitExpr = lib.concatMapStringsSep " || " (u: ''._SYSTEMD_UNIT == "${u}"'') allProxyUnits;
   proxyUnitExpr =
     if (cfg.proxyMessageRegex or null) != null then
-      ''(${rawProxyUnitExpr}) && match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}')''
+      if cfg.proxyStructured then
+        ''(${rawProxyUnitExpr}) && ((.SYSLOG_IDENTIFIER == "${connLogIdent}") || match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}'))''
+      else
+        ''(${rawProxyUnitExpr}) && match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}')''
     else
       rawProxyUnitExpr;
   proxyNsStr = if hasProxyNs then cfg.proxyJournalNamespace else "";
@@ -345,7 +349,8 @@ let
         to_dns_cache = ''._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer" || ._proxy_kind == "structured_conn"'';
         parsed = ''._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer" || ._proxy_kind == "expected_drop" || ._proxy_kind == "structured_conn"'';
         dropped_expected = ''._proxy_kind == "dns_answer" || ._proxy_kind == "expected_drop"'';
-        rejected = ''._proxy_kind == "rejected"'';
+        # Route connlog_warn (sink failures / queue-overflow drops) to rejected so loss is always surfaced visibly.
+        rejected = ''._proxy_kind == "rejected" || ._proxy_kind == "connlog_warn"'';
       };
     };
 
@@ -620,6 +625,7 @@ let
         OBS_BOOT_ID="00000000-0000-4000-8000-000000000000" \
         OBS_PROXY_SOURCE=${lib.escapeShellArg proxySourceLabel} \
         OBS_PROXY_MULTI=${if multiProxy then "1" else "0"} \
+        OBS_CONN_LOG_IDENT=${lib.escapeShellArg connLogIdent} \
         OBS_STORE_TOKEN="validate-dummy-token" \
         OBS_STORE_URL=${lib.escapeShellArg cfg.storeUrl} \
         VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION="true" \
@@ -639,6 +645,7 @@ let
     export OBS_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"
     export OBS_PROXY_SOURCE=${lib.escapeShellArg proxySourceLabel}
     export OBS_PROXY_MULTI=${if multiProxy then "1" else "0"}
+    export OBS_CONN_LOG_IDENT=${lib.escapeShellArg connLogIdent}
     export OBS_SUDO_EXE=${lib.escapeShellArg "${sudoPkg}/bin/sudo"}
     export OBS_JOURNAL_STARTS="$(OBS_DATA_DIR=${lib.escapeShellArg cfg.dataDir} OBS_JOURNAL_PROBES=${lib.escapeShellArg journalProbesJson} ${obsHbEmit}/bin/obs-hb-emit --read-starts)"
     export VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION="true"

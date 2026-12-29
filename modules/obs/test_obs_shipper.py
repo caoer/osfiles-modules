@@ -428,6 +428,7 @@ def _run_vrl(
         "OBS_CLASS": "cos",
         "OBS_BOOT_ID": "33333333-4444-4555-8666-777777777777",
         "OBS_PROXY_SOURCE": proxy_source,
+        "OBS_CONN_LOG_IDENT": "sing-box-conn",
         **(extra_env or {}),
     }
     inp = "\n".join(json.dumps(r) for r in rows) + "\n"
@@ -1350,61 +1351,113 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             ),
             "rejected",
         ),
+        (
+            "neg_struct_conn_stdout_misconfig_with_conn_log_v",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "108",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                81,
+                _TRANSPORT="stdout",
+                SYSLOG_IDENTIFIER="sing-box",
+            ),
+            "rejected",
+        ),
+        (
+            "struct_connlog_warn_sink_failure",
+            rec(
+                "ERROR conn-log: conn_log write failed: disk full (dropped_delta=5, dropped=5, write_errors=1)",
+                "sing-box-entry.service",
+                82,
+            ),
+            "connlog_warn",
+        ),
     ]
     sout = _run_parse_proxy_structured_vrl(
         [c[1] for c in struct_cases], proxy_source="journald:sing-box-proxy"
     )
     assert len(sout) == len(struct_cases)
+    s_by_name: dict[str, dict[str, Any]] = {}
     for (name, _, exp_kind), got in zip(struct_cases, sout):
         assert got["_proxy_kind"] == exp_kind, f"{name}: expected {exp_kind}, got {got}"
-    assert sout[0]["_dns_ttl"] == 60
-    assert sout[0]["_dns_fqdn"] == "api.example.com"
-    assert sout[0]["_dns_ip"] == "192.0.2.10"
-    assert sout[0]["_proxy_unit"] == "sing-box-entry"
-    assert sout[0]["_metric_source"] == "journald:sing-box-entry"
-    assert sout[1]["_dns_ttl"] == 3600
-    assert sout[1]["_dns_fqdn"] == "v6.example.com"
-    assert sout[1]["_dns_ip"] == "2001:db8::1"
-    assert sout[1]["_proxy_unit"] == "sing-box-entry"
-    assert sout[1]["_metric_source"] == "journald:sing-box-entry"
+        if exp_kind in ("rejected", "connlog_warn", "dns_answer", "structured_conn"):
+            assert got.get("_metric_source") == "journald:sing-box-entry", f"{name}: missing source {got}"
+        s_by_name[name] = got
+    assert s_by_name["struct_dns_refreshed_a_ttl0"]["_dns_ttl"] == 60
+    assert s_by_name["struct_dns_refreshed_a_ttl0"]["_dns_fqdn"] == "api.example.com"
+    assert s_by_name["struct_dns_refreshed_a_ttl0"]["_dns_ip"] == "192.0.2.10"
+    assert s_by_name["struct_dns_refreshed_a_ttl0"]["_proxy_unit"] == "sing-box-entry"
+    assert s_by_name["struct_dns_refreshed_aaaa_max_u32"]["_dns_ttl"] == 3600
+    assert s_by_name["struct_dns_refreshed_aaaa_max_u32"]["_dns_fqdn"] == "v6.example.com"
+    assert s_by_name["struct_dns_refreshed_aaaa_max_u32"]["_dns_ip"] == "2001:db8::1"
+    assert s_by_name["struct_dns_refreshed_aaaa_max_u32"]["_proxy_unit"] == "sing-box-entry"
+    assert s_by_name["struct_connlog_warn_sink_failure"]["connlog_dropped_delta"] == 5
+    assert s_by_name["struct_connlog_warn_sink_failure"]["connlog_write_error"] == 1
     # Derived profile wins over untrusted doc.profile
-    assert sout[13]["profile"] == "alpha-1", sout[13]
-    assert sout[13]["_proxy_unit"] == "sing-box-entry"
-    assert sout[13]["_metric_source"] == "journald:sing-box-entry"
+    assert s_by_name["struct_conn_valid_u17_profile_derived"]["profile"] == "alpha-1"
+    assert s_by_name["struct_conn_valid_u17_profile_derived"]["_proxy_unit"] == "sing-box-entry"
     # Valid IP + single-label dst_name preserves IP and clears dst_name
-    assert sout[14]["dst_ip"] == "192.0.2.20"
-    assert "dst_name" not in sout[14] and sout[14]["dst_name_source"] == "none", sout[14]
+    single_lbl = s_by_name["struct_conn_valid_ip_single_label_dst_preserved"]
+    assert single_lbl["dst_ip"] == "192.0.2.20"
+    assert "dst_name" not in single_lbl and single_lbl["dst_name_source"] == "none", single_lbl
     # invalid.invalid sentinel without IP stays dst_name_source="none"
-    assert sout[15]["dst_name"] == "invalid.invalid" and sout[15]["dst_name_source"] == "none", sout[15]
+    sentinel = s_by_name["struct_conn_sentinel_without_ip_source_none"]
+    assert sentinel["dst_name"] == "invalid.invalid" and sentinel["dst_name_source"] == "none", sentinel
 
-    # Empty _SYSTEMD_UNIT + empty OBS_PROXY_SOURCE must fall back to "journald:proxy" / "proxy"
-    fb_out = _run_parse_proxy_structured_vrl(
+    # Custom OBS_CONN_LOG_IDENT override works cleanly
+    custom_out = _run_vrl(
+        "parse_proxy_structured.vrl",
         [
-            rec(
-                "+0000 2026-12-29 12:30:14 INFO [1 1ms] dns: refreshed A fb.example.com. 60 IN A 192.0.2.55",
-                "",
-                90,
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "109",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                83,
+                SYSLOG_IDENTIFIER="sing-box-custom",
             )
         ],
-        proxy_source="",
+        extra_env={"OBS_CONN_LOG_IDENT": "sing-box-custom"},
     )
-    assert fb_out[0]["_proxy_kind"] == "dns_answer", fb_out[0]
-    assert fb_out[0]["_metric_source"] == "journald:proxy", fb_out[0]
-    assert fb_out[0]["_proxy_unit"] == "proxy", fb_out[0]
+    assert custom_out[0]["_proxy_kind"] == "structured_conn", custom_out[0]
+
+    # Empty _SYSTEMD_UNIT + empty OBS_PROXY_SOURCE must fall back to "journald:proxy" / "proxy" in BOTH parsers
+    fb_row = rec(
+        "+0000 2026-12-29 12:30:14 INFO [1 1ms] dns: refreshed A fb.example.com. 60 IN A 192.0.2.55",
+        "",
+        90,
+    )
+    for prog in ("parse_proxy.vrl", "parse_proxy_structured.vrl"):
+        fb_out = _run_vrl(prog, [fb_row], proxy_source="")
+        assert fb_out[0]["_proxy_kind"] == "dns_answer", f"{prog}: {fb_out[0]}"
+        assert fb_out[0]["_metric_source"] == "journald:proxy", f"{prog}: {fb_out[0]}"
+        assert fb_out[0]["_proxy_unit"] == "proxy", f"{prog}: {fb_out[0]}"
 
 
 def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_path: Path) -> None:
-    """End-to-end U17 structured pipeline (`parse_proxy_structured.vrl -> dns_cache.lua -> finalize_conn.vrl`):
+    """End-to-end U17 structured pipeline (`parse_proxy_structured.vrl -> proxy_route -> dns_cache.lua -> finalize_conn.vrl`):
     - Multi-proxy DNS + event_id isolation on colliding conn_id/dst_ip/timestamp
-    - Producer dst_name_source='dns' verified against refreshed DNS cache (not wiped) vs unverified -> partial
-    - Contract § 1 `?` query-string redaction across os_user/inbound_user/process_path/cgroup
-    - Unanchored /tmp/profiles/... path does not spoof UCC profile; ERROR dns: line does not poison cache
+    - Producer dst_name_source='dns' verified against refreshed DNS cache vs isolated unverified miss/mismatch -> partial
+    - Isolated Contract § 1 `?`-query and NixOS `/run/current-system/sw/bin` argv redaction per field
+    - `connlog_warn` and stdout `conn_log_v` misconfig routed visibly to `rejected` (matching `mk-shipper-config.nix`)
     """
     vrl = HERE / "vector"
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     in_file = tmp_path / "in.ndjson"
     out_file = tmp_path / "out.ndjson"
+    rej_file = tmp_path / "rej.ndjson"
 
     boot_id = "44444444-5555-4666-8777-888888888888"
     boot_hex = boot_id.replace("-", "")
@@ -1420,8 +1473,8 @@ def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_p
             "message": msg,
         }
 
-    def jconn(doc: dict[str, Any], unit: str, offset: int) -> dict[str, Any]:
-        return {
+    def jconn(doc: dict[str, Any], unit: str, offset: int, **extra: Any) -> dict[str, Any]:
+        row = {
             "_BOOT_ID": boot_hex,
             "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
             "_SYSTEMD_UNIT": unit,
@@ -1429,6 +1482,8 @@ def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_p
             "SYSLOG_IDENTIFIER": "sing-box-conn",
             "message": json.dumps(doc),
         }
+        row.update(extra)
+        return row
 
     events = [
         # Daemon A refreshes alpha.example -> 198.51.100.20; spoofed ERROR line must NOT overwrite it
@@ -1482,24 +1537,121 @@ def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_p
             "sing-box-cfip.service",
             10,
         ),
-        # Conn 3 (Contract § 1 `?`-query redaction + unverified dns claim -> partial=true, zero `?` leak)
+        # Conn 3 (isolated unverified dst_name_source="dns" cache miss -> partial=True, no dst_name)
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "98",
+                "inbound": "tun-in",
+                "outbound": "out-dns-miss",
+                "dst_ip": "198.51.100.99",
+                "dst_port": 443,
+                "dst_name": "unverified.example",
+                "dst_name_source": "dns",
+            },
+            "sing-box-entry.service",
+            20,
+        ),
+        # Conn 4 (isolated dst_name_source="dns" cache mismatch -> partial=True, cached FQDN wins)
         jconn(
             {
                 "conn_log_v": 1,
                 "conn_id": "99",
                 "inbound": "tun-in",
-                "outbound": "out-redact",
-                "dst_ip": "198.51.100.99",
+                "outbound": "out-dns-mismatch",
+                "dst_ip": "198.51.100.20",
                 "dst_port": 443,
-                "dst_name": "unverified.example",
+                "dst_name": "wrong.example",
                 "dst_name_source": "dns",
+            },
+            "sing-box-entry.service",
+            21,
+        ),
+        # Conns 5..9: isolated per-field redaction (os_user, inbound_user, process_path ?, cgroup ?, NixOS sw/bin argv)
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "100",
+                "inbound": "tun-in",
+                "outbound": "out-red-ou",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
                 "os_user": "alice?tok=secret1",
+            },
+            "sing-box-entry.service",
+            22,
+        ),
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "101",
+                "inbound": "tun-in",
+                "outbound": "out-red-iu",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
                 "inbound_user": "bob?key=secret2",
+            },
+            "sing-box-entry.service",
+            23,
+        ),
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "102",
+                "inbound": "tun-in",
+                "outbound": "out-red-pp",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
                 "process_path": "/opt/app/bin?api_key=secret3",
+            },
+            "sing-box-entry.service",
+            24,
+        ),
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "103",
+                "inbound": "tun-in",
+                "outbound": "out-red-cg",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
                 "cgroup": "/system.slice/app.service?pw=secret4",
             },
             "sing-box-entry.service",
-            20,
+            25,
+        ),
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "104",
+                "inbound": "tun-in",
+                "outbound": "out-red-nixbin",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
+                "process_path": "/run/current-system/sw/bin/git clone secret5",
+            },
+            "sing-box-entry.service",
+            26,
+        ),
+        # Rejected events: connlog_warn sink failure + misconfigured stdout conn_log_v JSON
+        txt(
+            "ERROR conn-log: conn_log write failed: disk full (dropped_delta=5, dropped=5, write_errors=1)",
+            "sing-box-entry.service",
+            30,
+        ),
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "105",
+                "inbound": "tun-in",
+                "outbound": "out-misconfig",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
+            },
+            "sing-box-entry.service",
+            31,
+            _TRANSPORT="stdout",
+            SYSLOG_IDENTIFIER="sing-box",
         ),
     ]
     in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
@@ -1527,6 +1679,7 @@ type = "route"
 inputs = ["proxy_parse"]
 [transforms.proxy_route.route]
 to_dns_cache = '._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer"'
+rejected = '._proxy_kind == "rejected" || ._proxy_kind == "connlog_warn"'
 
 [transforms.proxy_dns_cache]
 type = "lua"
@@ -1550,6 +1703,12 @@ type = "file"
 inputs = ["conn_keep"]
 path = {json.dumps(str(out_file))}
 encoding.codec = "json"
+
+[sinks.rej]
+type = "file"
+inputs = ["proxy_route.rejected"]
+path = {json.dumps(str(rej_file))}
+encoding.codec = "json"
 """
     cfg_path = tmp_path / "vector-structured.toml"
     cfg_path.write_text(cfg, encoding="utf-8")
@@ -1561,6 +1720,7 @@ encoding.codec = "json"
         "OBS_BOOT_ID": boot_id,
         "OBS_PROXY_SOURCE": "journald:sing-box-proxy",
         "OBS_PROXY_MULTI": "1",
+        "OBS_CONN_LOG_IDENT": "sing-box-conn",
     }
     proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
     try:
@@ -1568,18 +1728,21 @@ encoding.codec = "json"
 
         deadline = time.monotonic() + 30.0
         rows: list[dict[str, Any]] = []
+        rej_rows: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
-            if out_file.exists():
+            if out_file.exists() and rej_file.exists():
                 lines = [ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                if len(lines) >= 3:
+                rlines = [ln for ln in rej_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if len(lines) >= 9 and len(rlines) >= 2:
                     rows = [json.loads(ln) for ln in lines]
+                    rej_rows = [json.loads(ln) for ln in rlines]
                     break
             time.sleep(0.2)
     finally:
         proc.terminate()
         proc.wait(timeout=5)
 
-    assert len(rows) == 3, f"expected 3 finalized structured conn events, got: {rows}"
+    assert len(rows) == 9, f"expected 9 finalized structured conn events, got: {rows}"
     by_out = {r["outbound"]: r for r in rows}
 
     a = by_out["out-alpha"]
@@ -1593,9 +1756,27 @@ encoding.codec = "json"
     assert "profile" not in b, f"unanchored /tmp/profiles must not spoof profile: {b}"
     assert a["event_id"] != b["event_id"], f"colliding multi-proxy event_ids: {a['event_id']}"
 
-    c = by_out["out-redact"]
-    assert c["partial"] is True, c
-    assert "dst_name" not in c and c["dst_name_source"] == "none", c
-    for secret_field in ("os_user", "inbound_user", "process_path", "cgroup"):
-        assert secret_field not in c, f"{secret_field} with ?query must be redacted: {c}"
-    assert "secret" not in json.dumps(c), f"query secret leaked into output: {c}"
+    # Isolated unverified DNS cache miss & cache mismatch both flip partial=True without redaction confounders
+    miss = by_out["out-dns-miss"]
+    assert miss["partial"] is True and "dst_name" not in miss and miss["dst_name_source"] == "none", miss
+    mismatch = by_out["out-dns-mismatch"]
+    assert mismatch["partial"] is True and mismatch["dst_name"] == "alpha.example" and mismatch["dst_name_source"] == "dns", mismatch
+
+    # Isolated per-field redaction assertions
+    for out_key, fld in (
+        ("out-red-ou", "os_user"),
+        ("out-red-iu", "inbound_user"),
+        ("out-red-pp", "process_path"),
+        ("out-red-cg", "cgroup"),
+        ("out-red-nixbin", "process_path"),
+    ):
+        ev = by_out[out_key]
+        assert ev["partial"] is True, f"{out_key}: must set partial=True: {ev}"
+        assert fld not in ev, f"{out_key}: {fld} must be redacted: {ev}"
+        assert "secret" not in json.dumps(ev), f"{out_key}: secret leaked: {ev}"
+
+    # Verify connlog_warn + misconfigured stdout conn_log_v both routed to rejected with per-unit source
+    assert len(rej_rows) == 2, f"expected 2 rejected rows, got: {rej_rows}"
+    rej_kinds = sorted(r["_proxy_kind"] for r in rej_rows)
+    assert rej_kinds == ["connlog_warn", "rejected"], rej_rows
+    assert all(r["_metric_source"] == "journald:sing-box-entry" for r in rej_rows), rej_rows

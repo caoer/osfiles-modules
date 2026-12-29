@@ -37,24 +37,15 @@
 #      - Strictly anchored `TRACE|DEBUG|INFO` `dns: exchanged|cached|refreshed A|AAAA`
 #        -> `_proxy_kind = "dns_answer"` with `_metric_source` and `_dns_ts_us`
 #      - Strictly anchored `ERROR conn-log: conn_log ...`
-#        -> `_proxy_kind = "connlog_warn"` surfacing `dropped_delta > 0` and any
-#        sink failure kind (`open failed`, `encode failed`, `write failed`)
+#        -> `_proxy_kind = "connlog_warn"` with `_metric_source` surfacing
+#        `dropped_delta > 0` and any sink failure kind (routed to `rejected` in
+#        osfiles-modules `mk-shipper-config.nix` so drops/errors always alert)
 #      - Unrecognized `ERROR|FATAL|PANIC` `conn-log:` lines -> `rejected`
-#      - Anchored `TRACE|DEBUG|INFO` keyed outbound connection-open text lines
-#        (including `multiplex`, `UoT`, and `packet` forms)
-#        -> `_proxy_kind = "text_open"` with `_metric_source`, `conn_id`, `_ts_s`
-#        (deduplicated per `(source, conn_id)` in `proxy_dial_err_corr` so
-#        transports such as `outbound/vless` that log two text opens for one
-#        connection count once)
-#      - Anchored `ERROR` keyed `connection: open (packet )?connection to <dest>
-#        using (outbound|endpoint)/<proto>[<tag>]: <err>` and
-#        `connection: listen packet connection using (?:using )?(outbound|endpoint)/<proto>[<tag>]: <err>`
-#        failed-dial lines
-#        -> `_proxy_kind = "text_dial_error"` with `_metric_source`, `conn_id`, `_ts_s`
-#        (correlated by `(source, conn_id)` in `proxy_dial_err_corr` alongside
-#        deduplicated `text_open` and stateful `native_open` accounting)
-#      - Native journald (`_TRANSPORT == "journal"`) JSON objects carrying
-#        `conn_log_v` under an unexpected `SYSLOG_IDENTIFIER` -> `rejected`
+#      - Anchored `TRACE|DEBUG|INFO` keyed outbound connection-open and `ERROR`
+#        failed-dial text lines -> `_proxy_kind = "text_open"` / `"text_dial_error"`
+#        (kept in lockstep with `osfiles` U17 parser)
+#      - JSON objects carrying `conn_log_v` under an unexpected `SYSLOG_IDENTIFIER`
+#        or non-journal transport -> `rejected`
 #      - All other proxy text lines -> `_proxy_kind = "ignore"`.
 
 host_cfg = get_env_var("OBS_HOST") ?? "unknown"
@@ -269,7 +260,7 @@ if ident == conn_log_ident {
           # valid spaced executable paths such as `/Applications/Google Chrome.app/...` or `/opt/Client - Beta/...`.
           pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
           pp_ctrl_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin)/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin|run/current-system/sw/bin)/[^\s/]+|etc/profiles/per-user/[^\s/]+/bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
           # Strip at most one remaining literal ` (deleted)` BEFORE control-byte expansion so a legitimate
           # `/bin/app (deleted) (deleted)` -> `/bin/app (deleted)` passes while `/usr/bin/python3\x01(deleted)`
           # still expands to `/usr/bin/python3 (deleted)` and is caught by `pp_bin_arg_re`.
@@ -403,6 +394,7 @@ if ident == conn_log_ident {
         if d > 0 || is_sink_err {
           out_w = {
             "_proxy_kind": "connlog_warn",
+            "_metric_source": source_label,
             "connlog_dropped_delta": d,
           }
           if is_sink_err {
@@ -771,7 +763,7 @@ if ident == conn_log_ident {
       } else {
         . = { "_proxy_kind": "ignore" }
       }
-    } else if (string(._TRANSPORT) ?? "") == "journal" && starts_with(raw_msg, "{") {
+    } else if starts_with(raw_msg, "{") {
       mis_doc, mis_err = parse_json(raw_msg)
       if mis_err == null && is_object(mis_doc) && exists(mis_doc.conn_log_v) {
         . = {

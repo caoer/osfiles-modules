@@ -11,10 +11,13 @@ host_cfg = get_env_var("OBS_HOST") ?? "unknown"
 class_cfg = get_env_var("OBS_CLASS") ?? "desk"
 env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
 raw_unit = string(._SYSTEMD_UNIT) ?? ""
+env_unit = replace(get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc", r'^journald:', "")
 unit_base = if raw_unit != "" {
   replace(raw_unit, r'\.service$', "")
+} else if env_unit != "" {
+  env_unit
 } else {
-  replace(get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc", r'^journald:', "")
+  "proxy"
 }
 source_label = "journald:" + unit_base
 

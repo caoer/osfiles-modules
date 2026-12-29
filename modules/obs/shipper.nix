@@ -165,6 +165,12 @@ in
       description = "When true, parse structured JSON proxy lines directly instead of running the 4-line reduce window.";
     };
 
+    connLogIdent = lib.mkOption {
+      type = lib.types.str;
+      default = "sing-box-conn";
+      description = "SYSLOG_IDENTIFIER emitted by sing-box native journald conn_log records in structured mode.";
+    };
+
     reduceExpireMs = lib.mkOption {
       type = lib.types.ints.positive;
       default = 2000;
