@@ -164,6 +164,11 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
     discards_v = 0
     has_js = false
     js_v = 0
+    has_cld = false
+    cld_v = 0
+    has_cle = false
+    cle_v = 0
+    clean_sfs = []
 
     if !counters_unread {
       counters_bad = false
@@ -174,6 +179,7 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
         unparsed = push(unparsed, "inputs")
       } else {
         inp_bad = false
+        seen_sources = []
         for_each(inp_arr) -> |_i, item| {
           if !is_object(item) {
             inp_bad = true
@@ -183,16 +189,60 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
             lp_v, elp = int(item.lines_parsed)
             ld_v, eld = int(item.lines_dropped_expected)
             lj_v, elj = int(item.lines_rejected)
-            if es != null || src_v == "" || elr != null || lr_v < 0 || elp != null || lp_v < 0 || eld != null || ld_v < 0 || elj != null || lj_v < 0 || lr_v != lp_v + lj_v || ld_v > lp_v {
+            sto_ok = true
+            has_sto = exists(item.structured_text_opens)
+            sto_v = 0
+            if has_sto {
+              sto_parsed, sto_err = int(item.structured_text_opens)
+              if sto_err != null || sto_parsed < 0 {
+                sto_ok = false
+              } else {
+                sto_v = sto_parsed
+              }
+            }
+            sno_ok = true
+            has_sno = exists(item.structured_native_opens)
+            sno_v = 0
+            if has_sno {
+              sno_parsed, sno_err = int(item.structured_native_opens)
+              if sno_err != null || sno_parsed < 0 {
+                sno_ok = false
+              } else {
+                sno_v = sno_parsed
+              }
+            }
+            stde_ok = true
+            has_stde = exists(item.structured_text_dial_errors)
+            stde_v = 0
+            if has_stde {
+              stde_parsed, stde_err = int(item.structured_text_dial_errors)
+              if stde_err != null || stde_parsed < 0 {
+                stde_ok = false
+              } else {
+                stde_v = stde_parsed
+              }
+            }
+            if es != null || src_v == "" || includes(seen_sources, src_v) || elr != null || lr_v < 0 || elp != null || lp_v < 0 || eld != null || ld_v < 0 || elj != null || lj_v < 0 || lr_v != lp_v + lj_v || ld_v > lp_v || !sto_ok || !sno_ok || !stde_ok {
               inp_bad = true
             } else {
-              clean_inputs = push(clean_inputs, {
+              seen_sources = push(seen_sources, src_v)
+              cleaned_item = {
                 "source": src_v,
                 "lines_read": lr_v,
                 "lines_parsed": lp_v,
                 "lines_dropped_expected": ld_v,
                 "lines_rejected": lj_v,
-              })
+              }
+              if has_sto {
+                cleaned_item.structured_text_opens = sto_v
+              }
+              if has_sno {
+                cleaned_item.structured_native_opens = sno_v
+              }
+              if has_stde {
+                cleaned_item.structured_text_dial_errors = stde_v
+              }
+              clean_inputs = push(clean_inputs, cleaned_item)
             }
           }
         }
@@ -218,7 +268,7 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
         buf_max_v = bm_v
       }
 
-      if bb_err == null && bm_err == null && buf_bytes_v > buf_max_v {
+      if bb_err == null && bm_err == null && bb_v >= 0 && bm_v >= 0 && buf_bytes_v > buf_max_v {
         counters_bad = true
         unparsed = push(unparsed, "buffer_bytes")
       }
@@ -239,6 +289,50 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
         } else {
           has_js = true
           js_v = js_parsed
+        }
+      }
+
+      if exists(doc.connlog_dropped) {
+        cld_parsed, cld_err = int(doc.connlog_dropped)
+        if cld_err != null || cld_parsed < 0 {
+          counters_bad = true
+          unparsed = push(unparsed, "connlog_dropped")
+        } else {
+          has_cld = true
+          cld_v = cld_parsed
+        }
+      }
+
+      if exists(doc.connlog_errors) {
+        cle_parsed, cle_err = int(doc.connlog_errors)
+        if cle_err != null || cle_parsed < 0 {
+          counters_bad = true
+          unparsed = push(unparsed, "connlog_errors")
+        } else {
+          has_cle = true
+          cle_v = cle_parsed
+        }
+      }
+
+      if exists(doc.structured_fallback_sources) {
+        sfs_arr, sfs_err = array(doc.structured_fallback_sources)
+        if sfs_err != null {
+          counters_bad = true
+          unparsed = push(unparsed, "structured_fallback_sources")
+        } else {
+          sfs_bad = false
+          for_each(sfs_arr) -> |_i, item| {
+            sv, se = string(item)
+            if se != null || sv == "" {
+              sfs_bad = true
+            } else {
+              clean_sfs = push(clean_sfs, sv)
+            }
+          }
+          if sfs_bad || length(clean_sfs) == 0 {
+            counters_bad = true
+            unparsed = push(unparsed, "structured_fallback_sources")
+          }
         }
       }
 
@@ -272,6 +366,15 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
       out.discards = discards_v
       if has_js {
         out.journald_suppressed = js_v
+      }
+      if has_cld {
+        out.connlog_dropped = cld_v
+      }
+      if has_cle {
+        out.connlog_errors = cle_v
+      }
+      if length(clean_sfs) > 0 {
+        out.structured_fallback_sources = clean_sfs
       }
     }
 

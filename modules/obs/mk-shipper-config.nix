@@ -53,22 +53,54 @@ let
     || canaryEnabled
     || (hasProxy && !hasProxyNs);
 
-  connLogIdent = cfg.connLogIdent or "sing-box-conn";
+  connLogIdent = cfg.proxyConnLogIdentifier or "sing-box-conn";
+  validConnLogIdent = builtins.match "[a-zA-Z0-9._-]+" connLogIdent != null;
+  hasStructuredProxy = hasProxy && cfg.proxyStructured;
+  proxySourceLabels = lib.unique (
+    map (u: "journald:${lib.removeSuffix ".service" u}") allProxyUnits
+  );
+  reservedProxySources = [
+    "journald:auth"
+    "journald:kfw"
+    "journald:guest"
+    "journald:canary"
+  ];
+  collidingProxySources = builtins.filter (s: builtins.elem s reservedProxySources) proxySourceLabels;
+
+  assertions = [
+    {
+      assertion = validConnLogIdent;
+      message = "osf.obs.shipper.proxyConnLogIdentifier must match [a-zA-Z0-9._-]+ (got: '${connLogIdent}').";
+    }
+    {
+      assertion = collidingProxySources == [ ];
+      message = "osf.obs.shipper proxy unit source label(s) collide with reserved non-proxy sources (${lib.concatStringsSep ", " collidingProxySources}).";
+    }
+    {
+      assertion = (cfg.proxyMessageRegex or null) == null || !(lib.hasInfix "'" cfg.proxyMessageRegex);
+      message = "osf.obs.shipper.proxyMessageRegex must not contain single quotes (embedded in VRL r'...' literal).";
+    }
+  ];
+
   proxyUnitStr = if hasProxy then builtins.head allProxyUnits else "";
-  rawProxyUnitExpr = lib.concatMapStringsSep " || " (u: ''._SYSTEMD_UNIT == "${u}"'') allProxyUnits;
+  rawProxyUnitExpr = lib.concatMapStringsSep " || " (
+    u: "._SYSTEMD_UNIT == ${builtins.toJSON u}"
+  ) allProxyUnits;
+  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[\d+\s+[^\]]+\]\s+)?(?:conn-log:|dns:\s)|\[\d+\s+[^\]]+\]\s+(?:inbound/|outbound/|endpoint/|connection:\s|router:\s+found\s+process\s+path:))'';
   proxyUnitExpr =
-    if (cfg.proxyMessageRegex or null) != null then
-      if cfg.proxyStructured then
-        ''(${rawProxyUnitExpr}) && ((.SYSLOG_IDENTIFIER == "${connLogIdent}") || match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}'))''
+    if cfg.proxyStructured then
+      if (cfg.proxyMessageRegex or null) != null then
+        ''(${rawProxyUnitExpr}) && ((.SYSLOG_IDENTIFIER == ${builtins.toJSON connLogIdent}) || starts_with(strip_whitespace(string(.message) ?? ""), "{") || match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${structuredTextSignalRe}') || match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}'))''
       else
-        ''(${rawProxyUnitExpr}) && match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}')''
+        rawProxyUnitExpr
+    else if (cfg.proxyMessageRegex or null) != null then
+      ''(${rawProxyUnitExpr}) && .SYSLOG_IDENTIFIER != ${builtins.toJSON connLogIdent} && match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}')''
     else
-      rawProxyUnitExpr;
+      ''(${rawProxyUnitExpr}) && .SYSLOG_IDENTIFIER != ${builtins.toJSON connLogIdent}'';
   proxyNsStr = if hasProxyNs then cfg.proxyJournalNamespace else "";
   proxySourceLabel = if hasProxy then "journald:${lib.removeSuffix ".service" proxyUnitStr}" else "";
-  proxySourcesCsv = lib.concatMapStringsSep "," (
-    u: "journald:${lib.removeSuffix ".service" u}"
-  ) allProxyUnits;
+  proxySourcesCsv = lib.concatStringsSep "," proxySourceLabels;
+  structuredProxySourcesCsv = if hasStructuredProxy then proxySourcesCsv else "";
 
   # One unfiltered source per journal (R3-2): checkpoints always advance on
   # unfiltered entries so quiet filtered units never trigger false journal_gaps.
@@ -98,10 +130,12 @@ let
     OBS_DATA_DIR = cfg.dataDir;
     OBS_BUFFER_MAX_BYTES = toString cfg.bufferMaxBytes;
     OBS_PROXY_ENABLED = if hasProxy then "1" else "0";
+    OBS_PROXY_STRUCTURED = if hasStructuredProxy then "1" else "0";
     OBS_PROXY_UNIT = proxyUnitStr;
     OBS_PROXY_NAMESPACE = proxyNsStr;
     OBS_PROXY_SOURCE = proxySourceLabel;
     OBS_PROXY_SOURCES = proxySourcesCsv;
+    OBS_STRUCTURED_SOURCES = structuredProxySourcesCsv;
     OBS_PROXY_MULTI = if multiProxy then "1" else "0";
     OBS_AUDIT_FILE = lib.optionalString hasAudit (builtins.head effectiveAuditPaths);
     OBS_AUDIT_FILES = lib.concatStringsSep ":" effectiveAuditPaths;
@@ -188,7 +222,7 @@ let
     proxy = proxyUnitExpr;
   }
   // lib.optionalAttrs cfg.enableJournaldSuppressed {
-    suppressed = ''._UID == "0" && (.SYSLOG_IDENTIFIER == "systemd-journald" || .SYSLOG_IDENTIFIER == "systemd-journal") && (._SYSTEMD_UNIT == "systemd-journald@${proxyNsStr}.service" || ._SYSTEMD_UNIT == "systemd-journald.service")'';
+    suppressed = ''._UID == "0" && (.SYSLOG_IDENTIFIER == "systemd-journald" || .SYSLOG_IDENTIFIER == "systemd-journal") && (._SYSTEMD_UNIT == ${builtins.toJSON "systemd-journald@${proxyNsStr}.service"} || ._SYSTEMD_UNIT == "systemd-journald.service")'';
   };
 
   parsedMetricInputs =
@@ -345,13 +379,24 @@ let
     proxy_route = {
       type = "route";
       inputs = [ "proxy_parse" ];
-      route = {
-        to_dns_cache = ''._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer" || ._proxy_kind == "structured_conn"'';
-        parsed = ''._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer" || ._proxy_kind == "expected_drop" || ._proxy_kind == "structured_conn"'';
-        dropped_expected = ''._proxy_kind == "dns_answer" || ._proxy_kind == "expected_drop"'';
-        # Route connlog_warn (sink failures / queue-overflow drops) to rejected so loss is always surfaced visibly.
-        rejected = ''._proxy_kind == "rejected" || ._proxy_kind == "connlog_warn"'';
-      };
+      route =
+        if cfg.proxyStructured then
+          {
+            to_dns_cache = ''._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer"'';
+            parsed = ''._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer"'';
+            dropped_expected = ''._proxy_kind == "dns_answer"'';
+            rejected = ''._proxy_kind == "rejected"'';
+            connlog_drop = ''._proxy_kind == "connlog_warn" && (int(.connlog_dropped_delta) ?? 0) > 0'';
+            connlog_err = ''._proxy_kind == "connlog_warn" && (int(.connlog_write_error) ?? 0) > 0'';
+            dial_err_corr = ''._proxy_kind == "text_open" || ._proxy_kind == "structured_conn" || ._proxy_kind == "text_dial_error"'';
+          }
+        else
+          {
+            to_dns_cache = ''._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer"'';
+            parsed = ''._proxy_kind == "conn_line" || ._proxy_kind == "dns_answer" || ._proxy_kind == "expected_drop"'';
+            dropped_expected = ''._proxy_kind == "dns_answer" || ._proxy_kind == "expected_drop"'';
+            rejected = ''._proxy_kind == "rejected"'';
+          };
     };
 
     proxy_dns_cache = {
@@ -375,6 +420,90 @@ let
         emit = "._drop_event != true && ._conn_rejected != true";
         rejected = "._conn_rejected == true";
       };
+    };
+  }
+  // lib.optionalAttrs hasStructuredProxy {
+    m_connlog_dropped = {
+      type = "log_to_metric";
+      inputs = [ "proxy_route.connlog_drop" ];
+      metrics = [
+        {
+          type = "counter";
+          field = "connlog_dropped_delta";
+          increment_by_value = true;
+          name = "obs_connlog_dropped_total";
+        }
+      ];
+    };
+
+    m_connlog_errors = {
+      type = "log_to_metric";
+      inputs = [ "proxy_route.connlog_err" ];
+      metrics = [
+        {
+          type = "counter";
+          field = "connlog_write_error";
+          increment_by_value = true;
+          name = "obs_connlog_errors_total";
+        }
+      ];
+    };
+
+    proxy_dial_err_corr = {
+      type = "lua";
+      version = "2";
+      inputs = [ "proxy_route.dial_err_corr" ];
+      hooks.process = "process";
+      source = readVrl "dial_err_corr.lua";
+    };
+
+    proxy_dial_err_corr_route = {
+      type = "route";
+      inputs = [ "proxy_dial_err_corr" ];
+      route = {
+        text_open = ''._corr_emit == "text_open"'';
+        native_open = ''._corr_emit == "native_open"'';
+        text_dial_error = ''._corr_emit == "text_dial_error"'';
+      };
+    };
+
+    m_structured_text_opens = {
+      type = "log_to_metric";
+      inputs = [ "proxy_dial_err_corr_route.text_open" ];
+      metrics = [
+        {
+          type = "counter";
+          field = "_metric_source";
+          name = "obs_structured_text_opens_total";
+          tags.source = "{{ _metric_source }}";
+        }
+      ];
+    };
+
+    m_structured_text_dial_errors = {
+      type = "log_to_metric";
+      inputs = [ "proxy_dial_err_corr_route.text_dial_error" ];
+      metrics = [
+        {
+          type = "counter";
+          field = "_metric_source";
+          name = "obs_structured_text_dial_errors_total";
+          tags.source = "{{ _metric_source }}";
+        }
+      ];
+    };
+
+    m_structured_native_opens = {
+      type = "log_to_metric";
+      inputs = [ "proxy_dial_err_corr_route.native_open" ];
+      metrics = [
+        {
+          type = "counter";
+          field = "_metric_source";
+          name = "obs_structured_native_opens_total";
+          tags.source = "{{ _metric_source }}";
+        }
+      ];
     };
   }
   // lib.optionalAttrs (hasProxy && !cfg.proxyStructured) {
@@ -553,7 +682,12 @@ let
   ]
   ++ lib.optional (parsedMetricInputs != [ ]) "m_input_parsed"
   ++ lib.optional (droppedExpectedMetricInputs != [ ]) "m_input_dropped_expected"
-  ++ lib.optional cfg.enableJournaldSuppressed "m_journald_suppressed";
+  ++ lib.optional cfg.enableJournaldSuppressed "m_journald_suppressed"
+  ++ lib.optional hasStructuredProxy "m_connlog_dropped"
+  ++ lib.optional hasStructuredProxy "m_connlog_errors"
+  ++ lib.optional hasStructuredProxy "m_structured_text_opens"
+  ++ lib.optional hasStructuredProxy "m_structured_text_dial_errors"
+  ++ lib.optional hasStructuredProxy "m_structured_native_opens";
 
   storeSink = {
     type = "http";
@@ -590,6 +724,11 @@ let
     tls.ca_file = toString cfg.tlsCaFile;
   };
 
+  # Vector >= 0.58 accepts flush_period_secs = 0 to disable set expiry;
+  # Vector 0.57 rejects 0 ("Flush period for sets must be greater or equal to 1 secs").
+  promFlushPeriodSecs =
+    if lib.versionAtLeast ((cfg.package or pkgs.vector).version or "0.58.0") "0.58.0" then 0 else 86400;
+
   vectorSettings = {
     data_dir = cfg.dataDir;
     inherit sources;
@@ -599,15 +738,21 @@ let
         type = "prometheus_exporter";
         inputs = promInputs;
         address = "${localhost}:${toString cfg.metricsPort}";
-        flush_period_secs = 0;
+        flush_period_secs = promFlushPeriodSecs;
         suppress_timestamp = true;
       };
       store = storeSink;
     };
   };
 
+  checkedVectorSettings = lib.foldl' (
+    acc: a:
+    assert lib.assertMsg a.assertion a.message;
+    acc
+  ) vectorSettings assertions;
+
   tomlFormat = pkgs.formats.toml { };
-  rawVectorConfig = tomlFormat.generate "obs-shipper-vector.toml" vectorSettings;
+  rawVectorConfig = tomlFormat.generate "obs-shipper-vector.toml" checkedVectorSettings;
 
   # Validate TOML and every VRL/Lua transform at build time using dummy env vars
   # and a writable temporary data_dir inside the Nix sandbox.
@@ -659,10 +804,12 @@ let
 in
 {
   inherit
+    assertions
     hasProxy
     obsCanary
     rawVectorConfig
+    validatedVectorConfig
     vectorLaunch
-    vectorSettings
     ;
+  vectorSettings = checkedVectorSettings;
 }

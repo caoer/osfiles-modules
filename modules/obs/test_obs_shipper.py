@@ -5,11 +5,15 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
+import socket
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
 
 
 def _load_hb_emit() -> Any:
@@ -1450,7 +1454,7 @@ def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_p
     - Multi-proxy DNS + event_id isolation on colliding conn_id/dst_ip/timestamp
     - Producer dst_name_source='dns' verified against refreshed DNS cache vs isolated unverified miss/mismatch -> partial
     - Isolated Contract § 1 `?`-query and NixOS `/run/current-system/sw/bin` argv redaction per field
-    - `connlog_warn` and stdout `conn_log_v` misconfig routed visibly to `rejected` (matching `mk-shipper-config.nix`)
+    - `connlog_warn` routed to `connlog_drop`/`connlog_err` and stdout `conn_log_v` misconfig routed visibly to `rejected` (matching `mk-shipper-config.nix`)
     """
     vrl = HERE / "vector"
     data_dir = tmp_path / "data"
@@ -1458,6 +1462,7 @@ def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_p
     in_file = tmp_path / "in.ndjson"
     out_file = tmp_path / "out.ndjson"
     rej_file = tmp_path / "rej.ndjson"
+    warn_file = tmp_path / "connlog_warn.ndjson"
 
     boot_id = "44444444-5555-4666-8777-888888888888"
     boot_hex = boot_id.replace("-", "")
@@ -1679,7 +1684,9 @@ type = "route"
 inputs = ["proxy_parse"]
 [transforms.proxy_route.route]
 to_dns_cache = '._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer"'
-rejected = '._proxy_kind == "rejected" || ._proxy_kind == "connlog_warn"'
+rejected = '._proxy_kind == "rejected"'
+connlog_drop = '._proxy_kind == "connlog_warn" && (int(.connlog_dropped_delta) ?? 0) > 0'
+connlog_err = '._proxy_kind == "connlog_warn" && (int(.connlog_write_error) ?? 0) > 0'
 
 [transforms.proxy_dns_cache]
 type = "lua"
@@ -1709,6 +1716,12 @@ type = "file"
 inputs = ["proxy_route.rejected"]
 path = {json.dumps(str(rej_file))}
 encoding.codec = "json"
+
+[sinks.warn]
+type = "file"
+inputs = ["proxy_route.connlog_drop"]
+path = {json.dumps(str(warn_file))}
+encoding.codec = "json"
 """
     cfg_path = tmp_path / "vector-structured.toml"
     cfg_path.write_text(cfg, encoding="utf-8")
@@ -1724,18 +1737,19 @@ encoding.codec = "json"
     }
     proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
     try:
-        import time
-
         deadline = time.monotonic() + 30.0
         rows: list[dict[str, Any]] = []
         rej_rows: list[dict[str, Any]] = []
+        warn_rows: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
-            if out_file.exists() and rej_file.exists():
+            if out_file.exists() and rej_file.exists() and warn_file.exists():
                 lines = [ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 rlines = [ln for ln in rej_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                if len(lines) >= 9 and len(rlines) >= 2:
+                wlines = [ln for ln in warn_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if len(lines) >= 9 and len(rlines) >= 1 and len(wlines) >= 1:
                     rows = [json.loads(ln) for ln in lines]
                     rej_rows = [json.loads(ln) for ln in rlines]
+                    warn_rows = [json.loads(ln) for ln in wlines]
                     break
             time.sleep(0.2)
     finally:
@@ -1775,8 +1789,570 @@ encoding.codec = "json"
         assert fld not in ev, f"{out_key}: {fld} must be redacted: {ev}"
         assert "secret" not in json.dumps(ev), f"{out_key}: secret leaked: {ev}"
 
-    # Verify connlog_warn + misconfigured stdout conn_log_v both routed to rejected with per-unit source
-    assert len(rej_rows) == 2, f"expected 2 rejected rows, got: {rej_rows}"
-    rej_kinds = sorted(r["_proxy_kind"] for r in rej_rows)
-    assert rej_kinds == ["connlog_warn", "rejected"], rej_rows
-    assert all(r["_metric_source"] == "journald:sing-box-entry" for r in rej_rows), rej_rows
+    # Verify stdout conn_log_v routes to rejected and connlog_warn routes to connlog_drop with per-unit source
+    assert len(rej_rows) == 1, f"expected 1 rejected row, got: {rej_rows}"
+    assert rej_rows[0]["_proxy_kind"] == "rejected"
+    assert rej_rows[0]["_metric_source"] == "journald:sing-box-entry"
+    assert len(warn_rows) == 1, f"expected 1 connlog_warn row, got: {warn_rows}"
+    assert warn_rows[0]["_proxy_kind"] == "connlog_warn"
+    assert warn_rows[0]["connlog_dropped_delta"] == 5
+    assert warn_rows[0]["connlog_write_error"] == 1
+    assert warn_rows[0]["_metric_source"] == "journald:sing-box-entry"
+
+
+def _nix_eval_json(expr: str) -> Any:
+    nix = shutil.which("nix")
+    assert nix is not None, "nix not found on PATH"
+    cp = subprocess.run(
+        [nix, "eval", "--impure", "--json", "--expr", expr],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert cp.returncode == 0, f"nix eval failed (rc={cp.returncode}):\n{cp.stderr}"
+    return json.loads(cp.stdout)
+
+
+def _nix_eval_expect_fail(expr: str, expected_substr: str) -> None:
+    nix = shutil.which("nix")
+    assert nix is not None, "nix not found on PATH"
+    cp = subprocess.run(
+        [nix, "eval", "--impure", "--json", "--expr", expr],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert cp.returncode != 0, f"expected nix eval to fail with {expected_substr!r}, got stdout: {cp.stdout[:200]}"
+    assert expected_substr in cp.stderr, f"expected {expected_substr!r} in stderr, got:\n{cp.stderr}"
+
+
+def _nix_prelude() -> str:
+    repo_str = json.dumps(str(REPO_ROOT))
+    return f"""
+let
+  repo = {repo_str};
+  lock = builtins.fromJSON (builtins.readFile (repo + "/flake.lock"));
+  np = lock.nodes.${{lock.nodes.root.inputs.nixpkgs}}.locked;
+  nixpkgs = builtins.fetchTree {{ inherit (np) type owner repo rev narHash; }};
+  pkgs = import nixpkgs {{ system = builtins.currentSystem; }};
+  lib = pkgs.lib;
+  nixosStub = hostName: ({{ ... }}: {{
+    options.networking.hostName = lib.mkOption {{ type = lib.types.str; default = hostName; }};
+    options.security.sudo.package = lib.mkOption {{ type = lib.types.package; default = pkgs.sudo; }};
+    options.assertions = lib.mkOption {{ type = lib.types.listOf lib.types.anything; default = []; }};
+    options.users = lib.mkOption {{ type = lib.types.anything; default = {{}}; }};
+    options.systemd = lib.mkOption {{ type = lib.types.anything; default = {{}}; }};
+  }});
+  evalShipper = hostName: shipperCfg: (lib.evalModules {{
+    specialArgs = {{ inherit pkgs; }};
+    modules = [
+      (nixosStub hostName)
+      (repo + "/modules/obs/shipper.nix")
+      {{ osf.obs.shipper = {{ enable = true; host = hostName; }} // shipperCfg; }}
+    ];
+  }}).config;
+  mkConfig = hostName: shipperCfg:
+    let cfg = (evalShipper hostName shipperCfg).osf.obs.shipper;
+    in import (repo + "/modules/obs/mk-shipper-config.nix") {{
+      inherit lib pkgs cfg;
+      sudoPkg = pkgs.sudo;
+    }};
+"""
+
+
+def test_mk_shipper_config_nix_eval_u17_and_assertions(tmp_path: Path) -> None:
+    """R3-1 + R3-3: evaluate shipper.nix + mk-shipper-config.nix directly, validate rendered
+    structured & reduced Vector configs, and enforce proxyConnLogIdentifier / reserved-source
+    / proxyMessageRegex assertions."""
+    singbox_re = (
+        r"^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)|"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\[\d+\])\s+"
+    )
+    expr = _nix_prelude() + f"""
+  structBuilt = mkConfig "cos-gz-proxy" {{
+    class = "cos";
+    enableProxy = true;
+    proxyUnit = "cfip.service";
+    extraProxyUnits = [ "sing-box-entry.service" ];
+    proxyStructured = true;
+    proxyConnLogIdentifier = "sing-box-conn";
+    proxyMessageRegex = {json.dumps(singbox_re)};
+    canary.enable = false;
+  }};
+  reducedBuilt = mkConfig "cos-stex-proxy" {{
+    class = "cos";
+    enableProxy = true;
+    proxyUnit = "sing-box-entry.service";
+    proxyStructured = false;
+    proxyConnLogIdentifier = "sing-box-conn";
+    canary.enable = false;
+  }};
+in {{
+  structured = structBuilt.vectorSettings;
+  reduced = reducedBuilt.vectorSettings;
+}}
+"""
+    data = _nix_eval_json(expr)
+    st = data["structured"]
+    rd = data["reduced"]
+
+    # Structured mode wires full U17 transforms, prom inputs, and hbEnv
+    for tname in (
+        "proxy_parse",
+        "proxy_route",
+        "proxy_dns_cache",
+        "conn_finalize",
+        "conn_route",
+        "m_connlog_dropped",
+        "m_connlog_errors",
+        "proxy_dial_err_corr",
+        "proxy_dial_err_corr_route",
+        "m_structured_text_opens",
+        "m_structured_text_dial_errors",
+        "m_structured_native_opens",
+    ):
+        assert tname in st["transforms"], f"missing U17 transform {tname}"
+    assert "proxy_reduce" not in st["transforms"]
+    assert st["transforms"]["m_connlog_dropped"]["metrics"][0]["increment_by_value"] is True
+    assert st["transforms"]["m_connlog_errors"]["metrics"][0]["increment_by_value"] is True
+    assert "connlog_warn" not in st["transforms"]["proxy_route"]["route"]["rejected"]
+    for mname in (
+        "m_connlog_dropped",
+        "m_connlog_errors",
+        "m_structured_text_opens",
+        "m_structured_text_dial_errors",
+        "m_structured_native_opens",
+    ):
+        assert mname in st["sinks"]["prom"]["inputs"], f"{mname} missing from prom sink"
+    hb_env = st["sources"]["hb_exec"]["environment"]
+    assert hb_env["OBS_PROXY_STRUCTURED"] == "1"
+    assert hb_env["OBS_STRUCTURED_SOURCES"] == "journald:cfip,journald:sing-box-entry"
+
+    # Reduced mode excludes connLogIdent and omits U17 structured transforms
+    assert '.SYSLOG_IDENTIFIER != "sing-box-conn"' in rd["transforms"]["system_route"]["route"]["proxy"]
+    assert "proxy_reduce" in rd["transforms"]
+    assert "proxy_dial_err_corr" not in rd["transforms"]
+    assert "m_connlog_dropped" not in rd["transforms"]
+    assert rd["sources"]["hb_exec"]["environment"]["OBS_PROXY_STRUCTURED"] == "0"
+    assert rd["sources"]["hb_exec"]["environment"]["OBS_STRUCTURED_SOURCES"] == ""
+
+    # Both rendered configs pass `vector validate --no-environment`
+    for label, cfg_obj in (("structured", st), ("reduced", rd)):
+        d = tmp_path / f"val-{label}"
+        d.mkdir()
+        cfg_copy = json.loads(json.dumps(cfg_obj))
+        cfg_copy["data_dir"] = str(d)
+        conf_p = tmp_path / f"{label}.json"
+        conf_p.write_text(json.dumps(cfg_copy), encoding="utf-8")
+        val_env = {
+            **os.environ,
+            "OBS_HOST": "cos-gz-proxy",
+            "OBS_CLASS": "cos",
+            "OBS_BOOT_ID": "11111111-2222-4333-8444-555555555555",
+            "OBS_PROXY_SOURCE": "journald:cfip",
+            "OBS_PROXY_MULTI": "1",
+            "OBS_CONN_LOG_IDENT": "sing-box-conn",
+            "OBS_STORE_TOKEN": "dummy",
+            "OBS_STORE_URL": "http://127.0.0.1:1/insert/jsonline",
+            "VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION": "true",
+        }
+        cp = subprocess.run(
+            ["vector", "validate", "--no-environment", str(conf_p)],
+            env=val_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert cp.returncode == 0, f"vector validate failed for {label}:\n{cp.stdout}\n{cp.stderr}"
+
+    # Assertions reject empty/unsafe proxyConnLogIdentifier, reserved source collision, and quote in proxyMessageRegex
+    for bad_ident in ("", 'bad"ident', "bad ident"):
+        _nix_eval_expect_fail(
+            _nix_prelude()
+            + f'in (mkConfig "h" {{ enableProxy = true; proxyUnit = "sing-box.service"; proxyStructured = true; proxyConnLogIdentifier = {json.dumps(bad_ident)}; canary.enable = false; }}).vectorSettings',
+            "proxyConnLogIdentifier must match [a-zA-Z0-9._-]+",
+        )
+    _nix_eval_expect_fail(
+        _nix_prelude()
+        + 'in (mkConfig "h" { enableProxy = true; proxyUnit = "auth.service"; canary.enable = false; }).vectorSettings',
+        "collide with reserved non-proxy sources",
+    )
+    _nix_eval_expect_fail(
+        _nix_prelude()
+        + """in (mkConfig "h" { enableProxy = true; proxyUnit = "cfip.service"; proxyMessageRegex = "bad'quote"; canary.enable = false; }).vectorSettings""",
+        "proxyMessageRegex must not contain single quotes",
+    )
+
+
+def test_structured_u17_nix_generated_e2e_connlog_dial_err_corr_hb_and_message_regex(tmp_path: Path) -> None:
+    """R3-1 + R3-3 live E2E over the actual Nix-generated mk-shipper-config.nix pipeline:
+    proves proxyMessageRegex pass-through for structured JSON/conn-log/dns/text_open/text_dial_error
+    while dropping cfip supervisor lines, multi-proxy isolation in dial_err_corr.lua,
+    increment_by_value connlog_dropped=502 & connlog_errors=1, obs-hb-emit scrape with discards=0,
+    structured_fallback_sources, and parse_hb.vrl pass-through."""
+    singbox_re = (
+        r"^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)|"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\[\d+\])\s+"
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        metrics_port = s.getsockname()[1]
+
+    expr = _nix_prelude() + f"""
+  built = mkConfig "cos-gz-proxy" {{
+    class = "cos";
+    enableProxy = true;
+    proxyUnit = "cfip.service";
+    extraProxyUnits = [ "sing-box-entry.service" ];
+    proxyStructured = true;
+    proxyConnLogIdentifier = "sing-box-conn";
+    proxyMessageRegex = {json.dumps(singbox_re)};
+    metricsPort = {metrics_port};
+    canary.enable = false;
+  }};
+in built.vectorSettings
+"""
+    cfg = _nix_eval_json(expr)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    in_file = tmp_path / "in.ndjson"
+    store_file = tmp_path / "store.ndjson"
+
+    # Keep every transform from mk-shipper-config.nix verbatim; only swap external I/O boundaries.
+    cfg["data_dir"] = str(data_dir)
+    cfg["sources"]["internal_metrics"]["scrape_interval_secs"] = 1
+    cfg["sources"].pop("journald_system", None)
+    cfg["sources"].pop("hb_exec", None)
+    cfg["sources"]["in_file"] = {
+        "type": "file",
+        "include": [str(in_file)],
+        "read_from": "beginning",
+    }
+    cfg["transforms"]["parse_in"] = {
+        "type": "remap",
+        "inputs": ["in_file"],
+        "source": ". = parse_json!(.message)",
+    }
+    cfg["transforms"]["system_route"]["inputs"] = ["parse_in"]
+    cfg["transforms"].pop("hb_parse", None)
+    cfg["transforms"].pop("hb_route", None)
+    cfg["transforms"]["mask_out"]["inputs"] = [
+        i for i in cfg["transforms"]["mask_out"]["inputs"] if i != "hb_route.emit"
+    ]
+    cfg["transforms"]["m_input_rejected"]["inputs"] = [
+        i for i in cfg["transforms"]["m_input_rejected"]["inputs"] if i != "hb_route.rejected"
+    ]
+    cfg["sinks"]["store"] = {
+        "type": "file",
+        "inputs": ["post_seq_arrays"],
+        "path": str(store_file),
+        "encoding": {"codec": "json"},
+    }
+
+    boot_id = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+    boot_hex = boot_id.replace("-", "")
+    base_us = 1798580000000000
+    events = [
+        # 1. Interleaved cfip supervisor lines -> dropped cleanly before proxy_parse (0 rejects!)
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "2026/12/29 10:00:00 INFO relay connection src=127.0.0.1:50302 dst=104.18.27.103:443 colo=HKG",
+        },
+        # 2. Bare DNS refreshed line (no timestamp -> tests proxyMessageRegex bypass!)
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 1000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "INFO [10 0ms] dns: refreshed A alpha.example. 120 IN A 198.51.100.10",
+        },
+        # 3. Unit A (cfip.service): bare text_open + native structured_conn for conn_id 101
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 2000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "INFO [101 0ms] outbound/direct[out-a]: outbound connection to 198.51.100.10:443",
+        },
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 3000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "sing-box-conn",
+            "_TRANSPORT": "journal",
+            "message": json.dumps(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "101",
+                    "inbound": "tun-in",
+                    "outbound": "out-a",
+                    "dst_ip": "198.51.100.10",
+                    "dst_port": 443,
+                    "dst_name": "alpha.example",
+                    "dst_name_source": "dns",
+                    "process_path": "/usr/bin/curl",
+                }
+            ),
+        },
+        # 4. Unit A: text_open + text_dial_error for conn_id 102
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 4000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "INFO [102 0ms] outbound/direct[out-a]: outbound connection to 198.51.100.11:443",
+        },
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 5000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "ERROR [102 5ms] connection: open connection to 198.51.100.11:443 using outbound/direct[out-a]: dial tcp timeout",
+        },
+        # 5. Unit A: bare ERROR conn-log warnings (dropped_delta=500 + write failed delta=2 -> total 502 drops, 1 error)
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 6000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "ERROR conn-log: conn_log queue overflow (dropped_delta=500, dropped=500, write_errors=0)",
+        },
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 7000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "\x1b[31mERROR\x1b[0m conn-log: conn_log write failed: disk full (dropped_delta=2, dropped=502, write_errors=1)",
+        },
+        # 6. Unit A: misconfigured stdout conn_log_v JSON under SYSLOG_IDENTIFIER="cfip" -> must pass proxyUnitExpr and reject!
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 8000),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": json.dumps(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "999",
+                    "inbound": "tun-in",
+                    "outbound": "out-a",
+                    "dst_ip": "198.51.100.10",
+                    "dst_port": 443,
+                }
+            ),
+        },
+        # 7. Unit B (sing-box-entry.service): SAME conn_id=101 text_open with NO native structured_conn ->
+        #    proves per-source isolation in dial_err_corr.lua AND surfaces structured_fallback_sources!
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 9000),
+            "_SYSTEMD_UNIT": "sing-box-entry.service",
+            "SYSLOG_IDENTIFIER": "sing-box",
+            "_TRANSPORT": "stdout",
+            "message": "+0000 2026-12-29 10:00:01 INFO [101 0ms] outbound/direct[out-b]: outbound connection to 198.51.100.20:443",
+        },
+    ]
+    in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "vector-u17-nix.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-gz-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": boot_id,
+        "OBS_PROXY_SOURCE": "journald:cfip",
+        "OBS_PROXY_MULTI": "1",
+        "OBS_CONN_LOG_IDENT": "sing-box-conn",
+        "VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION": "true",
+    }
+
+    hb_mod = _load_hb_emit()
+    metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
+    proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
+    samples: list[tuple[str, dict[str, str], float]] = []
+    hb_event: dict[str, Any] | None = None
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if store_file.exists() and store_file.read_text(encoding="utf-8").strip():
+                scraped, ok, _err = hb_mod.scrape_metrics(metrics_url, timeout=2.0)
+                if ok and hb_mod._has_store_metrics(scraped):
+                    cand = hb_mod.build_hb_event(
+                        host="cos-gz-proxy",
+                        host_class="cos",
+                        boot_id=boot_id,
+                        interval_s=60,
+                        configured_sources=["journald:cfip", "journald:sing-box-entry", "journald:auth"],
+                        samples=scraped,
+                        configured_buffer_max_bytes=268435488,
+                        clock_offset_ms=0.0,
+                        clock_synced=True,
+                        canary_expected=False,
+                        include_connlog_dropped=True,
+                        structured_sources=["journald:cfip", "journald:sing-box-entry"],
+                    )
+                    by_src = {r["source"]: r for r in cand.get("inputs", [])}
+                    if (
+                        cand.get("connlog_dropped") == 502
+                        and cand.get("connlog_errors") == 1
+                        and by_src.get("journald:cfip", {}).get("structured_text_opens") == 2
+                        and by_src.get("journald:cfip", {}).get("structured_native_opens") == 1
+                        and by_src.get("journald:cfip", {}).get("structured_text_dial_errors") == 1
+                        and by_src.get("journald:sing-box-entry", {}).get("structured_text_opens") == 1
+                        and by_src.get("journald:cfip", {}).get("lines_rejected") == 1
+                    ):
+                        samples = scraped
+                        hb_event = cand
+                        break
+            time.sleep(0.25)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    assert hb_event is not None, f"timed out waiting for full U17 metrics on {metrics_url}; last samples={samples[:20]}"
+    assert hb_event["discards"] == 0, f"expected discards=0 (dial_err_corr drops must be benign): {hb_event}"
+    assert hb_event["connlog_dropped"] == 502, hb_event
+    assert hb_event["connlog_errors"] == 1, hb_event
+    assert hb_event["structured_fallback_sources"] == ["journald:sing-box-entry"], hb_event
+    by_src = {r["source"]: r for r in hb_event["inputs"]}
+    cfip_in = by_src["journald:cfip"]
+    assert cfip_in["lines_parsed"] == 2 and cfip_in["lines_dropped_expected"] == 1 and cfip_in["lines_rejected"] == 1, cfip_in
+    assert cfip_in["structured_text_opens"] == 2 and cfip_in["structured_native_opens"] == 1 and cfip_in["structured_text_dial_errors"] == 1, cfip_in
+    entry_in = by_src["journald:sing-box-entry"]
+    assert entry_in["structured_text_opens"] == 1 and entry_in["structured_native_opens"] == 0 and entry_in["structured_text_dial_errors"] == 0, entry_in
+
+    # Verify the shipped conn event arrived at store with verified DNS & partial=False
+    store_rows = [json.loads(ln) for ln in store_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(store_rows) == 1, store_rows
+    assert store_rows[0]["stream"] == "conn"
+    assert store_rows[0]["dst_name"] == "alpha.example" and store_rows[0]["dst_name_source"] == "dns"
+    assert store_rows[0]["partial"] is False
+
+    # Verify parse_hb.vrl preserves EVERY U17 structured/connlog field intact
+    parsed_hb = _run_vrl("parse_hb.vrl", [{"message": json.dumps(hb_event)}])
+    assert len(parsed_hb) == 1 and parsed_hb[0]["_hb_kind"] == "emit", parsed_hb
+    assert parsed_hb[0]["connlog_dropped"] == 502
+    assert parsed_hb[0]["connlog_errors"] == 1
+    assert parsed_hb[0]["structured_fallback_sources"] == ["journald:sing-box-entry"]
+    p_by_src = {r["source"]: r for r in parsed_hb[0]["inputs"]}
+    assert p_by_src["journald:cfip"]["structured_text_opens"] == 2
+    assert p_by_src["journald:cfip"]["structured_native_opens"] == 1
+    assert p_by_src["journald:cfip"]["structured_text_dial_errors"] == 1
+    assert p_by_src["journald:sing-box-entry"]["structured_text_opens"] == 1
+
+
+def test_nixos_pp_bin_arg_re_across_all_parsers() -> None:
+    """R3-2: NixOS system/wrapper/profile bin paths with positional argv are redacted across
+    parse_proxy.vrl, parse_proxy_structured.vrl, and finalize_conn.vrl, while bare paths
+    (including single trailing ` (deleted)`) pass intact."""
+    boot_id = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+    boot_hex = boot_id.replace("-", "")
+    base_us = 1798590000000000
+
+    bad_paths = [
+        "/run/current-system/sw/bin/curl secret-arg",
+        "/run/wrappers/bin/sudo secret-arg",
+        "/etc/profiles/per-user/alice/bin/python3 secret-arg",
+        "/home/alice/.nix-profile/bin/curl secret-arg",
+        "/home/alice/.local/state/nix/profile/bin/curl secret-arg",
+        "/nix/profile/bin/curl secret-arg",
+        "/nix/var/nix/profiles/default/bin/curl secret-arg",
+        "/root/.nix-profile/bin/curl secret-arg",
+    ]
+    good_paths = [
+        "/run/current-system/sw/bin/curl",
+        "/run/wrappers/bin/sudo (deleted)",
+        "/etc/profiles/per-user/alice/bin/python3",
+        "/home/alice/.nix-profile/bin/curl",
+    ]
+
+    # 1. parse_proxy.vrl (reduced mode)
+    red_rows = [
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + i * 1000),
+            "_SYSTEMD_UNIT": "sing-box-proxy.service",
+            "message": f"INFO[0001] [{10 + i} 0ms] router: found process path: {p}, user: alice",
+        }
+        for i, p in enumerate(bad_paths + good_paths)
+    ]
+    red_out = _run_vrl("parse_proxy.vrl", red_rows)
+    for i, p in enumerate(bad_paths):
+        assert red_out[i]["partial"] is True and "process_path" not in red_out[i], f"parse_proxy leaked {p}: {red_out[i]}"
+    for j, p in enumerate(good_paths):
+        row = red_out[len(bad_paths) + j]
+        assert row.get("partial", False) is False and row["process_path"] == p.removesuffix(" (deleted)"), f"parse_proxy dropped valid {p}: {row}"
+
+    # 2. parse_proxy_structured.vrl (structured mode)
+    str_rows = [
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + i * 1000),
+            "_SYSTEMD_UNIT": "sing-box-proxy.service",
+            "SYSLOG_IDENTIFIER": "sing-box-conn",
+            "_TRANSPORT": "journal",
+            "message": json.dumps(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": str(100 + i),
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "198.51.100.10",
+                    "dst_port": 443,
+                    "process_path": p,
+                }
+            ),
+        }
+        for i, p in enumerate(bad_paths + good_paths)
+    ]
+    str_out = _run_vrl("parse_proxy_structured.vrl", str_rows)
+    for i, p in enumerate(bad_paths):
+        assert str_out[i]["partial"] is True and "process_path" not in str_out[i], f"parse_proxy_structured leaked {p}: {str_out[i]}"
+    for j, p in enumerate(good_paths):
+        row = str_out[len(bad_paths) + j]
+        assert row["partial"] is False and row["process_path"] == p.removesuffix(" (deleted)"), f"parse_proxy_structured dropped valid {p}: {row}"
+
+    # 3. finalize_conn.vrl (defense-in-depth gate for both structured and reduced)
+    fin_rows = [
+        {
+            "host": "cos-stex-proxy",
+            "class": "cos",
+            "boot_id": boot_id,
+            "conn_id": str(200 + i),
+            "_time": "2026-12-29T12:00:00Z",
+            "_open_ts_us": str(base_us + i * 1000),
+            "_metric_source": "journald:sing-box-proxy",
+            "_proxy_unit": "sing-box-proxy",
+            "conn_origin": "structured",
+            "inbound": "tun-in",
+            "outbound": "direct",
+            "dst_ip": "198.51.100.10",
+            "dst_port": 443,
+            "process_path": p,
+            "partial": False,
+        }
+        for i, p in enumerate(bad_paths + good_paths)
+    ]
+    fin_out = _run_vrl("finalize_conn.vrl", fin_rows)
+    for i, p in enumerate(bad_paths):
+        assert fin_out[i]["partial"] is True and "process_path" not in fin_out[i], f"finalize_conn leaked {p}: {fin_out[i]}"
+    for j, p in enumerate(good_paths):
+        row = fin_out[len(bad_paths) + j]
+        assert row["partial"] is False and row["process_path"] == p, f"finalize_conn dropped valid {p}: {row}"

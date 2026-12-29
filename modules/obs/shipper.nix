@@ -165,10 +165,10 @@ in
       description = "When true, parse structured JSON proxy lines directly instead of running the 4-line reduce window.";
     };
 
-    connLogIdent = lib.mkOption {
+    proxyConnLogIdentifier = lib.mkOption {
       type = lib.types.str;
       default = "sing-box-conn";
-      description = "SYSLOG_IDENTIFIER emitted by sing-box native journald conn_log records in structured mode.";
+      description = "SYSLOG_IDENTIFIER written by U17 sing-box conn_log native journald sink (dispatched in parse_proxy_structured.vrl for structured units and excluded in route transforms for reduced units).";
     };
 
     reduceExpireMs = lib.mkOption {
@@ -367,11 +367,7 @@ in
         assertion = !cfg.enableProxy || built.hasProxy;
         message = "osf.obs.shipper.enableProxy is true but neither proxyUnit nor extraProxyUnits is set.";
       }
-      {
-        assertion = cfg.proxyMessageRegex == null || !(lib.hasInfix "'" cfg.proxyMessageRegex);
-        message = "osf.obs.shipper.proxyMessageRegex must not contain single quotes (embedded in VRL r'...' literal).";
-      }
-    ];
+    ] ++ built.assertions;
 
     users = lib.mkIf (!cfg.dynamicUser) {
       groups.vector = { };

@@ -60,7 +60,7 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
   tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
   tag_balanced_brackets_re = r'^[^\[\]]*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\][^\[\]]*)*$'
   pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin)/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin|run/current-system/sw/bin|run/wrappers/bin|nix/profile/bin|nix/var/nix/profiles/default/bin|root/\.nix-profile/bin)/[^\s/]+|etc/profiles/per-user/[^\s/]+/bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile)/bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
 
   raw_msg = string(.message) ?? ""
   # Limit ANSI SGR stripping strictly to recognized leading logger prefix/level and

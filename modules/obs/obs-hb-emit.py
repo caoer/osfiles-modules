@@ -56,6 +56,8 @@ BENIGN_INTENTIONAL_DROP_COMPONENTS = frozenset(
         "proxy_ns_route",
         "proxy_route",
         "proxy_dns_cache",
+        "proxy_dial_err_corr",
+        "proxy_dial_err_corr_route",
         "proxy_reduce",
         "conn_route",
         "auth_route",
@@ -76,6 +78,11 @@ READ_METRIC_FAMILIES = frozenset(
         "obs_input_dropped_expected_total",
         "obs_input_rejected_total",
         "obs_journald_suppressed_total",
+        "obs_connlog_dropped_total",
+        "obs_connlog_errors_total",
+        "obs_structured_text_opens_total",
+        "obs_structured_text_dial_errors_total",
+        "obs_structured_native_opens_total",
         "vector_buffer_byte_size",
         "vector_buffer_size_bytes",
         "vector_buffer_max_byte_size",
@@ -662,6 +669,8 @@ def build_hb_event(
     audit_oldest: str | None = None,
     clock_error: str | None = None,
     include_journald_suppressed: bool | None = None,
+    include_connlog_dropped: bool = False,
+    structured_sources: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Build one contract-compliant `hb` event dictionary."""
     now = now or datetime.now(timezone.utc)
@@ -722,6 +731,11 @@ def build_hb_event(
     dropped_cur: dict[str, int] = {}
     rejected_cur: dict[str, int] = {}
     suppressed_cur = 0
+    connlog_dropped_cur = 0
+    connlog_errors_cur = 0
+    text_opens_cur: dict[str, int] = {}
+    text_dial_errors_cur: dict[str, int] = {}
+    native_opens_cur: dict[str, int] = {}
     store_discarded_cur = 0
     comp_discarded_cur = 0
     comp_errors_cur = 0
@@ -746,6 +760,22 @@ def build_hb_event(
                 rejected_cur[src] = rejected_cur.get(src, 0) + ival
         elif name == "obs_journald_suppressed_total":
             suppressed_cur += ival
+        elif name == "obs_connlog_dropped_total":
+            connlog_dropped_cur += ival
+        elif name == "obs_connlog_errors_total":
+            connlog_errors_cur += ival
+        elif name == "obs_structured_text_opens_total":
+            src = labels.get("source", "")
+            if src:
+                text_opens_cur[src] = text_opens_cur.get(src, 0) + ival
+        elif name == "obs_structured_text_dial_errors_total":
+            src = labels.get("source", "")
+            if src:
+                text_dial_errors_cur[src] = text_dial_errors_cur.get(src, 0) + ival
+        elif name == "obs_structured_native_opens_total":
+            src = labels.get("source", "")
+            if src:
+                native_opens_cur[src] = native_opens_cur.get(src, 0) + ival
         elif name in ("vector_buffer_byte_size", "vector_buffer_size_bytes") and labels.get("component_id") == "store":
             buffer_bytes = max(buffer_bytes, max(0, ival))
         elif (
@@ -768,7 +798,21 @@ def build_hb_event(
         elif name == "vector_buffer_corrupted_events_total":
             buf_corrupted_cur += ival
 
-    all_sources = list(dict.fromkeys(configured_sources + sorted(set(parsed_cur) | set(rejected_cur))))
+    structured_src_list = [s for s in (structured_sources or ()) if s]
+    structured_src_set = set(structured_src_list)
+    all_sources = list(
+        dict.fromkeys(
+            configured_sources
+            + structured_src_list
+            + sorted(
+                set(parsed_cur)
+                | set(rejected_cur)
+                | set(text_opens_cur)
+                | set(text_dial_errors_cur)
+                | set(native_opens_cur)
+            )
+        )
+    )
     if not all_sources:
         all_sources = ["journald:auth"]
 
@@ -784,18 +828,28 @@ def build_hb_event(
         c_read = c_parsed + c_rejected
         total_read += c_read
         total_rejected += c_rejected
-        inputs_list.append(
-            {
-                "source": src,
-                "lines_read": c_read,
-                "lines_parsed": c_parsed,
-                "lines_dropped_expected": c_dropped,
-                "lines_rejected": c_rejected,
-            }
-        )
+        entry: dict[str, Any] = {
+            "source": src,
+            "lines_read": c_read,
+            "lines_parsed": c_parsed,
+            "lines_dropped_expected": c_dropped,
+            "lines_rejected": c_rejected,
+        }
+        if (
+            src in text_opens_cur
+            or src in native_opens_cur
+            or src in text_dial_errors_cur
+            or src in structured_src_set
+        ):
+            entry["structured_text_opens"] = max(0, text_opens_cur.get(src, 0))
+            entry["structured_native_opens"] = max(0, native_opens_cur.get(src, 0))
+            entry["structured_text_dial_errors"] = max(0, text_dial_errors_cur.get(src, 0))
+        inputs_list.append(entry)
 
     discards = max(0, comp_discarded_cur + comp_errors_cur + buf_discarded_cur + buf_corrupted_cur)
     suppressed_total = max(0, suppressed_cur)
+    connlog_dropped_total = max(0, connlog_dropped_cur)
+    connlog_errors_total = max(0, connlog_errors_cur)
 
     if buffer_max_bytes <= 0:
         buffer_max_bytes = configured_buffer_max_bytes
@@ -837,6 +891,17 @@ def build_hb_event(
     }
     if include_journald_suppressed:
         event["journald_suppressed"] = suppressed_total
+    if include_connlog_dropped or connlog_dropped_total > 0:
+        event["connlog_dropped"] = connlog_dropped_total
+    if connlog_errors_total > 0:
+        event["connlog_errors"] = connlog_errors_total
+    fallback_sources = sorted(
+        src
+        for src, cnt in text_opens_cur.items()
+        if cnt > text_dial_errors_cur.get(src, 0) and native_opens_cur.get(src, 0) == 0
+    )
+    if fallback_sources:
+        event["structured_fallback_sources"] = fallback_sources
     if journal_rows:
         event["journals"] = journal_rows
     if audit_oldest:
@@ -940,8 +1005,10 @@ def main(argv: list[str] | None = None) -> int:
     canary_expected = os.environ.get("OBS_CANARY_EXPECTED", "1") == "1"
 
     proxy_enabled = os.environ.get("OBS_PROXY_ENABLED", "1") == "1"
+    proxy_structured = proxy_enabled and os.environ.get("OBS_PROXY_STRUCTURED", "0") == "1"
     proxy_unit = os.environ.get("OBS_PROXY_UNIT", "sing-box-ucc-ucc.service").strip() if proxy_enabled else ""
     raw_proxy_sources = os.environ.get("OBS_PROXY_SOURCES", "").strip()
+    raw_structured_sources = os.environ.get("OBS_STRUCTURED_SOURCES", "").strip() if proxy_enabled else ""
     if proxy_enabled and raw_proxy_sources:
         proxy_sources = [s.strip() for s in raw_proxy_sources.split(",") if s.strip()]
     else:
@@ -950,8 +1017,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         proxy_sources = [proxy_source] if (proxy_enabled and proxy_unit and proxy_source) else []
 
+    structured_sources: list[str] = []
+    if raw_structured_sources:
+        for item in raw_structured_sources.split(","):
+            item = item.strip()
+            if item and item not in structured_sources:
+                structured_sources.append(item)
+    elif proxy_structured:
+        structured_sources = list(proxy_sources)
+
     configured_sources: list[str] = []
-    for src in proxy_sources:
+    for src in proxy_sources + structured_sources:
         if src not in configured_sources:
             configured_sources.append(src)
     if audit_files:
@@ -1013,6 +1089,8 @@ def main(argv: list[str] | None = None) -> int:
         journals=journals,
         audit_oldest=audit_oldest,
         clock_error=clock_error,
+        include_connlog_dropped=proxy_structured,
+        structured_sources=structured_sources,
     )
 
     sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
