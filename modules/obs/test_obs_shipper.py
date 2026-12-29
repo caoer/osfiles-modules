@@ -414,15 +414,21 @@ encoding.codec = "json"
     assert rej_rows[0]["_metric_source"] == "journald:cfip"
 
 
-def _run_parse_proxy_vrl(rows: list[dict[str, Any]], *, proxy_source: str = "journald:sing-box-proxy") -> list[dict[str, Any]]:
-    vrl_path = HERE / "vector" / "parse_proxy.vrl"
+def _run_vrl(
+    program: str,
+    rows: list[dict[str, Any]],
+    *,
+    proxy_source: str = "journald:sing-box-proxy",
+    extra_env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    vrl_path = HERE / "vector" / program
     env = {
         **os.environ,
         "OBS_HOST": "cos-lax-proxy",
         "OBS_CLASS": "cos",
         "OBS_BOOT_ID": "33333333-4444-4555-8666-777777777777",
         "OBS_PROXY_SOURCE": proxy_source,
-        "OBS_PROXY_MULTI": "1",
+        **(extra_env or {}),
     }
     inp = "\n".join(json.dumps(r) for r in rows) + "\n"
     res = subprocess.run(
@@ -434,6 +440,12 @@ def _run_parse_proxy_vrl(rows: list[dict[str, Any]], *, proxy_source: str = "jou
         check=True,
     )
     return [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
+
+
+def _run_parse_proxy_vrl(
+    rows: list[dict[str, Any]], *, proxy_source: str = "journald:sing-box-proxy"
+) -> list[dict[str, Any]]:
+    return _run_vrl("parse_proxy.vrl", rows, proxy_source=proxy_source)
 
 
 def test_parse_proxy_nested_brackets_dname_multiplex_and_redis_pubsub() -> None:
@@ -560,43 +572,27 @@ def test_parse_proxy_nested_brackets_dname_multiplex_and_redis_pubsub() -> None:
 def _run_parse_proxy_structured_vrl(
     rows: list[dict[str, Any]], *, proxy_source: str = "journald:sing-box-proxy"
 ) -> list[dict[str, Any]]:
-    vrl_path = HERE / "vector" / "parse_proxy_structured.vrl"
-    env = {
-        **os.environ,
-        "OBS_HOST": "cos-lax-proxy",
-        "OBS_CLASS": "cos",
-        "OBS_BOOT_ID": "33333333-4444-4555-8666-777777777777",
-        "OBS_PROXY_SOURCE": proxy_source,
-        "OBS_PROXY_MULTI": "1",
-    }
-    inp = "\n".join(json.dumps(r) for r in rows) + "\n"
-    res = subprocess.run(
-        ["vector", "vrl", "--print-object", "--program", str(vrl_path), "--input", "/dev/stdin"],
-        input=inp,
-        text=True,
-        capture_output=True,
-        env=env,
-        check=True,
-    )
-    return [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
+    return _run_vrl("parse_proxy_structured.vrl", rows, proxy_source=proxy_source)
 
 
 def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
-    """Verify osfiles >=d6ed7c1e2 sync + outbound/oix catalog + R3-A1 structured DNS parity
+    """Verify osfiles >=d6ed7c1e2 sync + outbound/oix catalog + U17 R3-A1 structured parser parity
     while preserving multi-proxy _metric_source and _proxy_unit isolation."""
     boot_hex = "33333333444445558666777777777777"
     base_us = 1798560000000000
 
-    def rec(msg: str, unit: str, offset: int) -> dict[str, Any]:
-        return {
+    def rec(msg: str, unit: str, offset: int, **extra: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {
             "_BOOT_ID": boot_hex,
             "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
             "_SYSTEMD_UNIT": unit,
             "message": msg,
         }
+        row.update(extra)
+        return row
 
     proxy_cases = [
-        # 0: sing-box-oix periodic catalog refresh -> expected_drop
+        # --- Positive expected_drop / dns_answer cases ---
         (
             "oix_catalog_live",
             rec(
@@ -607,7 +603,6 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             "expected_drop",
             "journald:sing-box-oix",
         ),
-        # 1: d6ed7c1e2 DNS refreshed AAAA max uint32 -> dns_answer
         (
             "dns_refreshed_aaaa",
             rec(
@@ -618,7 +613,6 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             "dns_answer",
             "journald:sing-box-entry",
         ),
-        # 2: d6ed7c1e2 non-LDH / RFC 2317 / DNS-SD / client session closing / ConnectAck transient
         (
             "dns_ddr_underscore",
             rec(
@@ -650,11 +644,31 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             "journald:sing-box-entry",
         ),
         (
+            "dns_opt_pseudosection",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed OPT OPT PSEUDOSECTION: EDNS: version 0; flags:; udp: 1232",
+                "sing-box-entry.service",
+                5,
+            ),
+            "expected_drop",
+            "journald:sing-box-entry",
+        ),
+        (
+            "dns_caa_record",
+            rec(
+                '+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached CAA example.com. 300 IN CAA 0 issue "letsencrypt.org"',
+                "sing-box-entry.service",
+                6,
+            ),
+            "expected_drop",
+            "journald:sing-box-entry",
+        ),
+        (
             "rp_client_session_closing",
             rec(
                 "+0000 2026-12-29 11:26:06 INFO redis-pubsub client session 42 closing: deliver=12/4096B read=12/4096B sent=8192B acked=8192B",
                 "sing-box-sor-ucc-1.service",
-                5,
+                7,
             ),
             "expected_drop",
             "journald:sing-box-sor-ucc-1",
@@ -664,28 +678,168 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             rec(
                 "+0000 2026-12-29 11:26:38 ERROR inbound/shadowsocks[ss-in]: redis-pubsub publish ConnectAck: read tcp 192.0.2.1:44444->192.0.2.2:6379: connection reset by peer",
                 "sing-box-sor-ucc-1.service",
-                6,
+                8,
             ),
             "expected_drop",
             "journald:sing-box-sor-ucc-1",
         ),
         (
-            "rp_resolved",
+            "rp_reconnect_channel_closed",
             rec(
-                "redis-pubsub: resolved redis.internal.example:6379 \u2192 192.0.2.5:6379",
+                "+0000 2026-12-29 11:26:38 ERROR inbound/shadowsocks[ss-in]: redis-pubsub subscription error, reconnecting: subscription channel closed",
                 "sing-box-sor-ucc-1.service",
-                7,
+                9,
             ),
             "expected_drop",
             "journald:sing-box-sor-ucc-1",
         ),
-        # Negative boundaries that MUST reject
+        (
+            "rp_parse_unknown_type_max_u8",
+            rec(
+                "+0000 2026-12-29 11:26:38 ERROR inbound/shadowsocks[ss-in]: redis-pubsub parse: redis-pubsub: unknown message type: 255",
+                "sing-box-sor-ucc-1.service",
+                10,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_parse_connect_truncated",
+            rec(
+                "+0000 2026-12-29 11:26:38 ERROR inbound/shadowsocks[ss-in]: redis-pubsub parse: redis-pubsub: Connect truncated: need 12, have 4",
+                "sing-box-sor-ucc-1.service",
+                11,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_warn_session_limit_min",
+            rec(
+                "+0000 2026-12-29 11:26:38 WARN inbound/shadowsocks[ss-in]: redis-pubsub: rejecting connection, session limit reached: 1",
+                "sing-box-sor-ucc-1.service",
+                12,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_warn_session_limit_max_u32",
+            rec(
+                "+0000 2026-12-29 11:26:38 WARN inbound/shadowsocks[ss-in]: redis-pubsub: rejecting connection, session limit reached: 4294967295",
+                "sing-box-sor-ucc-1.service",
+                13,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_info_session_from",
+            rec(
+                "+0000 2026-12-29 11:26:01 INFO inbound/shadowsocks[ss-in]: redis-pubsub session 7 from client-alpha.1",
+                "sing-box-sor-ucc-1.service",
+                14,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_info_session_close_req",
+            rec(
+                "+0000 2026-12-29 11:26:02 INFO inbound/shadowsocks[ss-in]: redis-pubsub session 7 close requested",
+                "sing-box-sor-ucc-1.service",
+                15,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_info_session_timed_out",
+            rec(
+                "+0000 2026-12-29 11:26:03 INFO inbound/shadowsocks[ss-in]: redis-pubsub session 7 timed out",
+                "sing-box-sor-ucc-1.service",
+                16,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_info_session_closing",
+            rec(
+                "+0000 2026-12-29 11:26:04 INFO inbound/shadowsocks[ss-in]: redis-pubsub session 7 closing: deliver=1/2B read=3/4B sent=5B acked=6B",
+                "sing-box-sor-ucc-1.service",
+                17,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_resolved_v4",
+            rec(
+                "redis-pubsub: resolved redis.internal.example:6379 \u2192 192.0.2.5:6379",
+                "sing-box-sor-ucc-1.service",
+                18,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_resolved_v6_default_port",
+            rec(
+                "redis-pubsub: resolved redis.internal.example \u2192 [2001:db8::5]:6379",
+                "sing-box-sor-ucc-1.service",
+                19,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        # --- Negative boundaries that MUST reject ---
         (
             "neg_oix_catalog_keyed",
             rec(
                 "INFO[327704] [12345 0ms] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
                 "sing-box-oix.service",
-                8,
+                20,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_trace",
+            rec(
+                "TRACE[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                21,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_debug",
+            rec(
+                "DEBUG[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                22,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_warn",
+            rec(
+                "WARN[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                23,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_error",
+            rec(
+                "ERROR[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                24,
             ),
             "rejected",
             "journald:sing-box-oix",
@@ -695,17 +849,77 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             rec(
                 "INFO[327704] outbound/direct[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
                 "sing-box-oix.service",
-                9,
+                25,
             ),
             "rejected",
             "journald:sing-box-oix",
         ),
         (
-            "neg_oix_catalog_u32_overflow",
+            "neg_oix_catalog_endpoint_kind",
+            rec(
+                "INFO[327704] endpoint/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                26,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_u32_overflow_nodes",
             rec(
                 "INFO[327704] outbound/oix[oix]: catalog: 4294967296 nodes in 21 regions (0 new, 0 left)",
                 "sing-box-oix.service",
-                10,
+                27,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_u32_overflow_regions",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 4294967296 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                28,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_u32_overflow_added",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (4294967296 new, 0 left)",
+                "sing-box-oix.service",
+                29,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_u32_overflow_left",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 4294967296 left)",
+                "sing-box-oix.service",
+                30,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_unicode_digit",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: \u06688 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                31,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_ansi_body",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: \x1b[31m88\x1b[0m nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                32,
             ),
             "rejected",
             "journald:sing-box-oix",
@@ -715,17 +929,97 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             rec(
                 "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left) extra",
                 "sing-box-oix.service",
-                11,
+                33,
             ),
             "rejected",
             "journald:sing-box-oix",
         ),
         (
-            "neg_rp_noauth",
+            "neg_rp_noauth_connectack",
             rec(
                 "+0000 2026-12-29 11:26:37 ERROR inbound/shadowsocks[ss-in]: redis-pubsub publish ConnectAck: NOAUTH Authentication required.",
                 "sing-box-sor-ucc-1.service",
-                12,
+                34,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_noauth_reconnect",
+            rec(
+                "+0000 2026-12-29 11:26:37 ERROR inbound/shadowsocks[ss-in]: redis-pubsub subscription error, reconnecting: NOAUTH Authentication required.",
+                "sing-box-sor-ucc-1.service",
+                35,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_parse_type_256",
+            rec(
+                "+0000 2026-12-29 11:26:37 ERROR inbound/shadowsocks[ss-in]: redis-pubsub parse: redis-pubsub: unknown message type: 256",
+                "sing-box-sor-ucc-1.service",
+                36,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_warn_limit_zero",
+            rec(
+                "+0000 2026-12-29 11:26:37 WARN inbound/shadowsocks[ss-in]: redis-pubsub: rejecting connection, session limit reached: 0",
+                "sing-box-sor-ucc-1.service",
+                37,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_warn_limit_overflow",
+            rec(
+                "+0000 2026-12-29 11:26:37 WARN inbound/shadowsocks[ss-in]: redis-pubsub: rejecting connection, session limit reached: 4294967296",
+                "sing-box-sor-ucc-1.service",
+                38,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_info_session_sid_overflow",
+            rec(
+                "+0000 2026-12-29 11:26:01 INFO inbound/shadowsocks[ss-in]: redis-pubsub session 4294967296 timed out",
+                "sing-box-sor-ucc-1.service",
+                39,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_info_session_bad_cid",
+            rec(
+                "+0000 2026-12-29 11:26:01 INFO inbound/shadowsocks[ss-in]: redis-pubsub session 7 from https://evil.example/tok",
+                "sing-box-sor-ucc-1.service",
+                40,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_client_session_sid_overflow",
+            rec(
+                "+0000 2026-12-29 11:26:06 INFO redis-pubsub client session 4294967296 closing: deliver=12/4096B read=12/4096B sent=8192B acked=8192B",
+                "sing-box-sor-ucc-1.service",
+                41,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_rp_resolved_port_mismatch",
+            rec(
+                "redis-pubsub: resolved redis.internal.example:6379 \u2192 192.0.2.5:6380",
+                "sing-box-sor-ucc-1.service",
+                42,
             ),
             "rejected",
             "journald:sing-box-sor-ucc-1",
@@ -735,7 +1029,47 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
             rec(
                 "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 4294967296 IN A 192.0.2.1",
                 "sing-box-entry.service",
-                13,
+                43,
+            ),
+            "rejected",
+            "journald:sing-box-entry",
+        ),
+        (
+            "neg_dns_nr_rrtype_mismatch",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed DNAME x.example. 60 IN CNAME y.example.",
+                "sing-box-entry.service",
+                44,
+            ),
+            "rejected",
+            "journald:sing-box-entry",
+        ),
+        (
+            "neg_dns_nr_ttl_overflow",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached CNAME x.example. 4294967296 IN CNAME y.example.",
+                "sing-box-entry.service",
+                45,
+            ),
+            "rejected",
+            "journald:sing-box-entry",
+        ),
+        (
+            "neg_dns_nr_non_arpa_slash",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached PTR 10.0/25.example.com. 300 IN PTR host.example.org.",
+                "sing-box-entry.service",
+                46,
+            ),
+            "rejected",
+            "journald:sing-box-entry",
+        ),
+        (
+            "neg_dns_nr_cname_ptr_escape",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached CNAME a.example.org. 60 IN CNAME My\\ Printer.example.org.",
+                "sing-box-entry.service",
+                47,
             ),
             "rejected",
             "journald:sing-box-entry",
@@ -748,50 +1082,271 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
         assert got["_metric_source"] == exp_src, f"{name}: expected {exp_src}, got {got}"
     assert out[1]["_dns_ttl"] == 3600 and out[1]["_proxy_unit"] == "sing-box-entry", out[1]
 
-    # R3-A1 parity on parse_proxy_structured.vrl
-    struct_cases = [
+    # U17 + R3-A1 parity on parse_proxy_structured.vrl
+    def jconn(doc: dict[str, Any], unit: str, offset: int, **extra: Any) -> dict[str, Any]:
+        base = {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
+            "_SYSTEMD_UNIT": unit,
+            "_TRANSPORT": "journal",
+            "SYSLOG_IDENTIFIER": "sing-box-conn",
+            "message": json.dumps(doc),
+        }
+        base.update(extra)
+        return base
+
+    struct_cases: list[tuple[str, dict[str, Any], str]] = [
         (
             "struct_dns_refreshed_a_ttl0",
             rec(
                 "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 0 IN A 192.0.2.10",
                 "sing-box-entry.service",
-                20,
+                60,
             ),
             "dns_answer",
         ),
         (
             "struct_dns_refreshed_aaaa_max_u32",
             rec(
-                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed AAAA v6.example.com. 4294967295 IN AAAA 2001:db8::1",
+                "+0000 2026-12-29 12:30:14 \x1b[36mINFO\x1b[0m [\x1b[38;5;38m305891536\x1b[0m 2ms] dns: refreshed AAAA v6.example.com. 4294967295 IN AAAA 2001:db8::1",
                 "sing-box-entry.service",
-                21,
+                61,
             ),
             "dns_answer",
         ),
         (
-            "neg_struct_dns_ttl_u32_overflow",
+            "neg_struct_dns_error_level_spoof",
+            rec(
+                "ERROR [305891536 2ms] dns: refreshed A evil.example.com. 120 IN A 192.0.2.99",
+                "sing-box-entry.service",
+                62,
+            ),
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_unanchored_suffix",
+            rec(
+                "ERROR [305891536 2ms] bad user: dns: refreshed A evil.example.com. 120 IN A 192.0.2.99",
+                "sing-box-entry.service",
+                63,
+            ),
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_ansi_in_body_ttl",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. \x1b[31m60\x1b[0m IN A 192.0.2.10",
+                "sing-box-entry.service",
+                64,
+            ),
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_numeric_hyphen_tld",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A a.1-2. 60 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                65,
+            ),
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_ttl_u32_overflow_refreshed",
             rec(
                 "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 4294967296 IN A 192.0.2.10",
                 "sing-box-entry.service",
-                22,
+                66,
             ),
-            "rejected",
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_ttl_u32_overflow_exchanged",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: exchanged A api.example.com. 4294967296 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                67,
+            ),
+            "ignore",
         ),
         (
             "neg_struct_dns_ttl_i64_overflow",
             rec(
                 "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: exchanged A api.example.com. 9223372036854775808 IN A 192.0.2.10",
                 "sing-box-entry.service",
-                23,
+                68,
             ),
-            "rejected",
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_ttl_unicode_digit",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached A api.example.com. \u0666\u0660 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                69,
+            ),
+            "ignore",
         ),
         (
             "neg_struct_dns_rr_mismatch",
             rec(
                 "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed AAAA api.example.com. 60 IN A 192.0.2.10",
                 "sing-box-entry.service",
-                24,
+                70,
+            ),
+            "ignore",
+        ),
+        (
+            "neg_struct_dns_ts_overflow_no_abort",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 60 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                71,
+                __REALTIME_TIMESTAMP="9223372036854775807",
+            ),
+            "ignore",
+        ),
+        (
+            "struct_routine_oix_catalog_ignored",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                72,
+            ),
+            "ignore",
+        ),
+        (
+            "struct_conn_valid_u17_profile_derived",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "101",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                    "process_path": "/home/caoer115/.local/share/ucc/profiles/alpha-1/bin/tool",
+                    "profile": "spoofed-profile",
+                },
+                "sing-box-entry.service",
+                73,
+            ),
+            "structured_conn",
+        ),
+        (
+            "struct_conn_valid_ip_single_label_dst_preserved",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "102",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.20",
+                    "dst_port": 443,
+                    "dst_name": "localhost",
+                    "dst_name_source": "sniff",
+                },
+                "sing-box-entry.service",
+                74,
+            ),
+            "structured_conn",
+        ),
+        (
+            "struct_conn_sentinel_without_ip_source_none",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "103",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_port": 443,
+                    "dst_name": "invalid.invalid",
+                    "dst_name_source": "none",
+                },
+                "sing-box-entry.service",
+                75,
+            ),
+            "structured_conn",
+        ),
+        (
+            "neg_struct_conn_non_journal_transport",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "104",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                76,
+                _TRANSPORT="stdout",
+            ),
+            "rejected",
+        ),
+        (
+            "neg_struct_conn_bad_version",
+            jconn(
+                {
+                    "conn_log_v": 2,
+                    "conn_id": "105",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                77,
+            ),
+            "rejected",
+        ),
+        (
+            "neg_struct_conn_cid_u32_overflow",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "4294967296",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                78,
+            ),
+            "rejected",
+        ),
+        (
+            "neg_struct_conn_ts_overflow_no_abort",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "106",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                79,
+                __REALTIME_TIMESTAMP="9223372036854775807",
+            ),
+            "rejected",
+        ),
+        (
+            "neg_struct_conn_unexpected_ident_with_conn_log_v",
+            jconn(
+                {
+                    "conn_log_v": 1,
+                    "conn_id": "107",
+                    "inbound": "tun-in",
+                    "outbound": "direct",
+                    "dst_ip": "192.0.2.10",
+                    "dst_port": 443,
+                },
+                "sing-box-entry.service",
+                80,
+                SYSLOG_IDENTIFIER="sing-box",
             ),
             "rejected",
         ),
@@ -802,5 +1357,245 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
     assert len(sout) == len(struct_cases)
     for (name, _, exp_kind), got in zip(struct_cases, sout):
         assert got["_proxy_kind"] == exp_kind, f"{name}: expected {exp_kind}, got {got}"
-    assert sout[0]["_dns_ttl"] == 60 and sout[0]["_proxy_unit"] == "sing-box-entry", sout[0]
-    assert sout[1]["_dns_ttl"] == 3600 and sout[1]["_proxy_unit"] == "sing-box-entry", sout[1]
+    assert sout[0]["_dns_ttl"] == 60
+    assert sout[0]["_dns_fqdn"] == "api.example.com"
+    assert sout[0]["_dns_ip"] == "192.0.2.10"
+    assert sout[0]["_proxy_unit"] == "sing-box-entry"
+    assert sout[0]["_metric_source"] == "journald:sing-box-entry"
+    assert sout[1]["_dns_ttl"] == 3600
+    assert sout[1]["_dns_fqdn"] == "v6.example.com"
+    assert sout[1]["_dns_ip"] == "2001:db8::1"
+    assert sout[1]["_proxy_unit"] == "sing-box-entry"
+    assert sout[1]["_metric_source"] == "journald:sing-box-entry"
+    # Derived profile wins over untrusted doc.profile
+    assert sout[13]["profile"] == "alpha-1", sout[13]
+    assert sout[13]["_proxy_unit"] == "sing-box-entry"
+    assert sout[13]["_metric_source"] == "journald:sing-box-entry"
+    # Valid IP + single-label dst_name preserves IP and clears dst_name
+    assert sout[14]["dst_ip"] == "192.0.2.20"
+    assert "dst_name" not in sout[14] and sout[14]["dst_name_source"] == "none", sout[14]
+    # invalid.invalid sentinel without IP stays dst_name_source="none"
+    assert sout[15]["dst_name"] == "invalid.invalid" and sout[15]["dst_name_source"] == "none", sout[15]
+
+    # Empty _SYSTEMD_UNIT + empty OBS_PROXY_SOURCE must fall back to "journald:proxy" / "proxy"
+    fb_out = _run_parse_proxy_structured_vrl(
+        [
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [1 1ms] dns: refreshed A fb.example.com. 60 IN A 192.0.2.55",
+                "",
+                90,
+            )
+        ],
+        proxy_source="",
+    )
+    assert fb_out[0]["_proxy_kind"] == "dns_answer", fb_out[0]
+    assert fb_out[0]["_metric_source"] == "journald:proxy", fb_out[0]
+    assert fb_out[0]["_proxy_unit"] == "proxy", fb_out[0]
+
+
+def test_structured_proxy_u17_dns_join_redaction_and_multi_proxy_isolation(tmp_path: Path) -> None:
+    """End-to-end U17 structured pipeline (`parse_proxy_structured.vrl -> dns_cache.lua -> finalize_conn.vrl`):
+    - Multi-proxy DNS + event_id isolation on colliding conn_id/dst_ip/timestamp
+    - Producer dst_name_source='dns' verified against refreshed DNS cache (not wiped) vs unverified -> partial
+    - Contract § 1 `?` query-string redaction across os_user/inbound_user/process_path/cgroup
+    - Unanchored /tmp/profiles/... path does not spoof UCC profile; ERROR dns: line does not poison cache
+    """
+    vrl = HERE / "vector"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    in_file = tmp_path / "in.ndjson"
+    out_file = tmp_path / "out.ndjson"
+
+    boot_id = "44444444-5555-4666-8777-888888888888"
+    boot_hex = boot_id.replace("-", "")
+    base_us = 1798570000000000
+
+    def txt(msg: str, unit: str, offset: int) -> dict[str, Any]:
+        return {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
+            "_SYSTEMD_UNIT": unit,
+            "_TRANSPORT": "stdout",
+            "SYSLOG_IDENTIFIER": "sing-box",
+            "message": msg,
+        }
+
+    def jconn(doc: dict[str, Any], unit: str, offset: int) -> dict[str, Any]:
+        return {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
+            "_SYSTEMD_UNIT": unit,
+            "_TRANSPORT": "journal",
+            "SYSLOG_IDENTIFIER": "sing-box-conn",
+            "message": json.dumps(doc),
+        }
+
+    events = [
+        # Daemon A refreshes alpha.example -> 198.51.100.20; spoofed ERROR line must NOT overwrite it
+        txt(
+            "+0000 2026-12-29 12:30:14 INFO [1 1ms] dns: refreshed A alpha.example. 120 IN A 198.51.100.20",
+            "sing-box-entry.service",
+            0,
+        ),
+        txt(
+            "ERROR [1 1ms] spoof: dns: refreshed A evil.example. 3600 IN A 198.51.100.20",
+            "sing-box-entry.service",
+            1,
+        ),
+        # Daemon B refreshes beta.example -> SAME IP 198.51.100.20
+        txt(
+            "+0000 2026-12-29 12:30:14 INFO [2 1ms] dns: refreshed A beta.example. 120 IN A 198.51.100.20",
+            "sing-box-cfip.service",
+            0,
+        ),
+        # Conn 1 (Daemon A, conn_id=42): producer claims dst_name_source="dns" -> verified via cache!
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "42",
+                "inbound": "tun-in",
+                "outbound": "out-alpha",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
+                "dst_name": "alpha.example",
+                "dst_name_source": "dns",
+                "process_path": "/home/caoer115/.local/share/ucc/profiles/p-alpha/bin/app",
+                "profile": "spoofed-ignore-me",
+            },
+            "sing-box-entry.service",
+            10,
+        ),
+        # Conn 2 (Daemon B, SAME conn_id=42, SAME ts, SAME dst_ip, single-label dst_name="localhost"):
+        # clears "localhost" and joins beta.example from Daemon B's isolated cache; distinct event_id!
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "42",
+                "inbound": "tun-in",
+                "outbound": "out-beta",
+                "dst_ip": "198.51.100.20",
+                "dst_port": 443,
+                "dst_name": "localhost",
+                "dst_name_source": "sniff",
+                "process_path": "/tmp/profiles/victim/app",
+            },
+            "sing-box-cfip.service",
+            10,
+        ),
+        # Conn 3 (Contract § 1 `?`-query redaction + unverified dns claim -> partial=true, zero `?` leak)
+        jconn(
+            {
+                "conn_log_v": 1,
+                "conn_id": "99",
+                "inbound": "tun-in",
+                "outbound": "out-redact",
+                "dst_ip": "198.51.100.99",
+                "dst_port": 443,
+                "dst_name": "unverified.example",
+                "dst_name_source": "dns",
+                "os_user": "alice?tok=secret1",
+                "inbound_user": "bob?key=secret2",
+                "process_path": "/opt/app/bin?api_key=secret3",
+                "cgroup": "/system.slice/app.service?pw=secret4",
+            },
+            "sing-box-entry.service",
+            20,
+        ),
+    ]
+    in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    cfg = f"""
+data_dir = {json.dumps(str(data_dir))}
+
+[sources.in]
+type = "file"
+include = [{json.dumps(str(in_file))}]
+read_from = "beginning"
+
+[transforms.parse_in]
+type = "remap"
+inputs = ["in"]
+source = '. = parse_json!(.message)'
+
+[transforms.proxy_parse]
+type = "remap"
+inputs = ["parse_in"]
+source = {json.dumps((vrl / "parse_proxy_structured.vrl").read_text(encoding="utf-8"))}
+
+[transforms.proxy_route]
+type = "route"
+inputs = ["proxy_parse"]
+[transforms.proxy_route.route]
+to_dns_cache = '._proxy_kind == "structured_conn" || ._proxy_kind == "dns_answer"'
+
+[transforms.proxy_dns_cache]
+type = "lua"
+version = "2"
+inputs = ["proxy_route.to_dns_cache"]
+hooks.process = "process"
+source = {json.dumps((vrl / "dns_cache.lua").read_text(encoding="utf-8"))}
+
+[transforms.conn_finalize]
+type = "remap"
+inputs = ["proxy_dns_cache"]
+source = {json.dumps((vrl / "finalize_conn.vrl").read_text(encoding="utf-8"))}
+
+[transforms.conn_keep]
+type = "filter"
+inputs = ["conn_finalize"]
+condition = "._drop_event != true && ._conn_rejected != true"
+
+[sinks.out]
+type = "file"
+inputs = ["conn_keep"]
+path = {json.dumps(str(out_file))}
+encoding.codec = "json"
+"""
+    cfg_path = tmp_path / "vector-structured.toml"
+    cfg_path.write_text(cfg, encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-stex-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": boot_id,
+        "OBS_PROXY_SOURCE": "journald:sing-box-proxy",
+        "OBS_PROXY_MULTI": "1",
+    }
+    proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
+    try:
+        import time
+
+        deadline = time.monotonic() + 30.0
+        rows: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            if out_file.exists():
+                lines = [ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if len(lines) >= 3:
+                    rows = [json.loads(ln) for ln in lines]
+                    break
+            time.sleep(0.2)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    assert len(rows) == 3, f"expected 3 finalized structured conn events, got: {rows}"
+    by_out = {r["outbound"]: r for r in rows}
+
+    a = by_out["out-alpha"]
+    assert a["dst_name"] == "alpha.example" and a["dst_name_source"] == "dns", a
+    assert a["partial"] is False, a
+    assert a["profile"] == "p-alpha", a
+
+    b = by_out["out-beta"]
+    assert b["dst_name"] == "beta.example" and b["dst_name_source"] == "dns", b
+    assert b["partial"] is False, b
+    assert "profile" not in b, f"unanchored /tmp/profiles must not spoof profile: {b}"
+    assert a["event_id"] != b["event_id"], f"colliding multi-proxy event_ids: {a['event_id']}"
+
+    c = by_out["out-redact"]
+    assert c["partial"] is True, c
+    assert "dst_name" not in c and c["dst_name_source"] == "none", c
+    for secret_field in ("os_user", "inbound_user", "process_path", "cgroup"):
+        assert secret_field not in c, f"{secret_field} with ?query must be redacted: {c}"
+    assert "secret" not in json.dumps(c), f"query secret leaked into output: {c}"

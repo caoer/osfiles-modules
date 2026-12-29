@@ -1,15 +1,76 @@
-# Parse structured JSON proxy lines (`conn_origin = "structured"`).
-# Also accepts DNS answer lines to populate the shipper DNS join cache when
-# the structured line carries `dst_ip` without `dst_name`.
+# Unified single-path ordered parser for U17 structured proxy units
+# (`conn_origin = "structured"`).
+#
+# Receives EVERY journald entry of the configured structured proxy unit(s) on
+# ONE linear FIFO channel ahead of `proxy_dns_cache`, dispatching on
+# `SYSLOG_IDENTIFIER == OBS_CONN_LOG_IDENT` (default `"sing-box-conn"`):
+#   1. `SYSLOG_IDENTIFIER == connLogIdent`:
+#      - Rejects missing or non-journal transports (`_TRANSPORT != "journal"`)
+#        visibly so misconfigured stdout/syslog emission never silently disappears
+#      - Requires `conn_log_v == 1` (integer) and uint32 decimal `conn_id`;
+#        validates optional wire field `network` (string, omitted on
+#        `sing-box-sor` `sor.31`, stripped before emit) and ignores
+#        destination-less UDP multiplex/UoT packet records (`network` omitted
+#        or `"udp"`, explicit integer `dst_port == 0`, no `dst_ip`, absent or
+#        `invalid.invalid` `dst_name`, and non-contradictory `dst_name_source`)
+#        while rejecting non-string, explicit `null`/empty, or non-`"udp"` `network`,
+#        omitted/`null` `dst_port`, or contradictory `dst_name_source`
+#      - Checks presence and string type of `dst_ip`/`dst_name` and optional
+#        attribution fields (`process_path`, `os_user`, `cgroup`, `inbound_user`)
+#        before coercion; never strips ANSI escape sequences on the JSON path so
+#        `\x1b` is treated as a control char and cannot spoof UCC `profile`
+#      - Enforces RFC 1035 DNS length limits (<= 253 bytes total, <= 63 per label);
+#        when `dst_ip` is valid and `dst_name` is non-FQDN, oversized, or
+#        `invalid.invalid`, clears `dst_name` and sets `dst_name_source = "none"`
+#        so the connection is never dropped and stays eligible for `proxy_dns_cache`
+#      - Accepts `invalid.invalid` sentinel ONLY when `dst_ip` is absent, with
+#        `dst_name_source = "none"` (never `"sniff"`)
+#      - Rejects contradictory `dst_name` + `dst_name_source == "none"`
+#      - Preserves valid executable `process_path` bytes (including trailing spaces)
+#        while stripping one trailing ` (deleted)` marker; derives `profile`
+#        strictly from the clean anchored prefix
+#        `^/(?:home/[A-Za-z0-9._-]+|root)/\.local/share/ucc/profiles/<slug>/`
+#        (ignoring untrusted JSON `profile`), then sanitizes any suffix control
+#        bytes in `process_path` or attribution fields to `?` and marks
+#        `partial = true` so attribution cannot be evaded
+#   2. Proxy unit regular text lines (other `SYSLOG_IDENTIFIER`):
+#      - Strictly anchored `TRACE|DEBUG|INFO` `dns: exchanged|cached|refreshed A|AAAA`
+#        -> `_proxy_kind = "dns_answer"` with `_metric_source` and `_dns_ts_us`
+#      - Strictly anchored `ERROR conn-log: conn_log ...`
+#        -> `_proxy_kind = "connlog_warn"` surfacing `dropped_delta > 0` and any
+#        sink failure kind (`open failed`, `encode failed`, `write failed`)
+#      - Unrecognized `ERROR|FATAL|PANIC` `conn-log:` lines -> `rejected`
+#      - Anchored `TRACE|DEBUG|INFO` keyed outbound connection-open text lines
+#        (including `multiplex`, `UoT`, and `packet` forms)
+#        -> `_proxy_kind = "text_open"` with `_metric_source`, `conn_id`, `_ts_s`
+#        (deduplicated per `(source, conn_id)` in `proxy_dial_err_corr` so
+#        transports such as `outbound/vless` that log two text opens for one
+#        connection count once)
+#      - Anchored `ERROR` keyed `connection: open (packet )?connection to <dest>
+#        using (outbound|endpoint)/<proto>[<tag>]: <err>` and
+#        `connection: listen packet connection using (?:using )?(outbound|endpoint)/<proto>[<tag>]: <err>`
+#        failed-dial lines
+#        -> `_proxy_kind = "text_dial_error"` with `_metric_source`, `conn_id`, `_ts_s`
+#        (correlated by `(source, conn_id)` in `proxy_dial_err_corr` alongside
+#        deduplicated `text_open` and stateful `native_open` accounting)
+#      - Native journald (`_TRANSPORT == "journal"`) JSON objects carrying
+#        `conn_log_v` under an unexpected `SYSLOG_IDENTIFIER` -> `rejected`
+#      - All other proxy text lines -> `_proxy_kind = "ignore"`.
 
 host_cfg = get_env_var("OBS_HOST") ?? "unknown"
 class_cfg = get_env_var("OBS_CLASS") ?? "desk"
 env_boot_id = get_env_var("OBS_BOOT_ID") ?? "00000000-0000-4000-8000-000000000000"
+conn_log_ident = get_env_var("OBS_CONN_LOG_IDENT") ?? "sing-box-conn"
+if conn_log_ident == "" { conn_log_ident = "sing-box-conn" }
+
 raw_unit = string(._SYSTEMD_UNIT) ?? ""
+env_unit = replace(get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc", r'^journald:', "")
 unit_base = if raw_unit != "" {
   replace(raw_unit, r'\.service$', "")
+} else if env_unit != "" {
+  env_unit
 } else {
-  replace(get_env_var("OBS_PROXY_SOURCE") ?? "journald:sing-box-ucc-ucc", r'^journald:', "")
+  "proxy"
 }
 source_label = "journald:" + unit_base
 
@@ -22,51 +83,144 @@ boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
   downcase(env_boot_id)
 }
 
-rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
-rt_us, rt_err = parse_int(rt_us_str)
-if rt_err != null || rt_us <= 0 {
-  . = {
-    "_proxy_kind": "rejected",
-    "_metric_source": source_label,
-  }
-} else {
-  ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
-  time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
-  ts_secs = to_int(rt_us / 1000000)
+fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]|[a-z][a-z0-9-]*[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z]|[a-z0-9][a-z0-9-]*[a-z][a-z0-9-]*[a-z0-9])$'
+single_label_re = r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
+tag_balanced_brackets_re = r'^[^\[\]]*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\][^\[\]]*)*$'
 
-  raw_msg = strip_whitespace(strip_ansi_escape_codes(string(.message) ?? ""))
+ident = string(.SYSLOG_IDENTIFIER) ?? ""
+transport_ok = (string(._TRANSPORT) ?? "") == "journal"
+raw_json = strip_whitespace(string(.message) ?? "")
 
-  # Structured JSON line from U17 patched sing-box
-  if starts_with(raw_msg, "{") {
-    doc, jerr = parse_json(raw_msg)
-    if jerr != null || !is_object(doc) {
+if ident == conn_log_ident {
+  rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+  rt_us, rt_err = parse_int(rt_us_str, base: 10)
+  if !transport_ok || rt_err != null || rt_us <= 0 || !starts_with(raw_json, "{") {
+    . = {
+      "_proxy_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  } else {
+    doc, jerr = parse_json(raw_json)
+    ts_val, ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
+    if jerr != null || !is_object(doc) || ts_err != null {
       . = {
         "_proxy_kind": "rejected",
         "_metric_source": source_label,
       }
     } else {
-      conn_id = string(doc.conn_id) ?? ""
-      inbound = string(doc.inbound) ?? ""
-      outbound = string(doc.outbound) ?? ""
-      dst_port = int(doc.dst_port) ?? 0
-      dst_ip = string(doc.dst_ip) ?? ""
-      dst_name = downcase(replace(string(doc.dst_name) ?? "", r'\.$', ""))
-      dst_name_ok = dst_name != "" && !match(dst_name, r'\.\d+$') && match(dst_name, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
-      dst_ip_ok = dst_ip != "" && (is_ipv4(dst_ip) || is_ipv6(dst_ip))
-      bad_dst_name = dst_name != "" && !dst_name_ok
-      bad_dst_ip = dst_ip != "" && !dst_ip_ok
-      pr = string(doc.profile) ?? ""
-      bad_profile = (exists(doc.profile) && !is_string(doc.profile)) || (pr != "" && !match(pr, r'^[a-zA-Z0-9._-]+$'))
+      time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+      ts_secs = to_int(rt_us / 1000000)
 
-      if !match(conn_id, r'^\d+$') || inbound == "" || outbound == "" || dst_port < 1 || dst_port > 65535 || (!dst_ip_ok && !dst_name_ok) || bad_dst_name || bad_dst_ip || bad_profile {
+      ver_ok = exists(doc.conn_log_v) && is_integer(doc.conn_log_v) && int!(doc.conn_log_v) == 1
+
+      conn_id = string(doc.conn_id) ?? ""
+      cid_i, cid_err = parse_int(conn_id, base: 10)
+      conn_id_ok = match(conn_id, r'^\d{1,10}$') && cid_err == null && cid_i >= 0 && cid_i <= 4294967295
+
+      inbound = if exists(doc.inbound) && is_string(doc.inbound) { string!(doc.inbound) } else { "" }
+      outbound = if exists(doc.outbound) && is_string(doc.outbound) { string!(doc.outbound) } else { "" }
+      # Reject URL-shaped values (`://`, paths, query/fragment, scheme prefixes) in tags/users so
+      # synthetic URLs can never survive into `conn` fields or `_msg` (contract § 1, A26).
+      tag_url_re = r'(?i)(?:[/?#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
+      bad_tags = strip_whitespace(inbound) == "" || strip_whitespace(outbound) == "" ||
+                 match(inbound, r'[\x00-\x1f\x7f]') || match(outbound, r'[\x00-\x1f\x7f]') ||
+                 match(inbound, tag_url_re) || match(outbound, tag_url_re)
+      dst_port_present = exists(doc.dst_port) && doc.dst_port != null
+      dst_port_is_int = dst_port_present && is_integer(doc.dst_port)
+      dst_port = if dst_port_is_int { int!(doc.dst_port) } else { 0 }
+      bad_dst_port_type = dst_port_present && !dst_port_is_int
+
+      dst_ip_present = exists(doc.dst_ip) && doc.dst_ip != null && doc.dst_ip != ""
+      dst_ip_str = if dst_ip_present && is_string(doc.dst_ip) { string!(doc.dst_ip) } else { "" }
+      dst_ip_ok = dst_ip_str != "" && (is_ipv4(dst_ip_str) || is_ipv6(dst_ip_str))
+      bad_dst_ip = dst_ip_present && !dst_ip_ok
+
+      dst_name_present = exists(doc.dst_name) && doc.dst_name != null && doc.dst_name != ""
+      bad_dst_name_type = dst_name_present && !is_string(doc.dst_name)
+      dst_name_raw = if dst_name_present && is_string(doc.dst_name) { string!(doc.dst_name) } else { "" }
+      dst_name_norm = downcase(replace(dst_name_raw, r'\.$', ""))
+      is_sentinel = dst_name_norm == "invalid.invalid"
+      dst_name_valid_fqdn = dst_name_norm != "" && length(dst_name_norm) <= 253 && !match(dst_name_norm, r'[a-z0-9-]{64}') && !is_ipv4(dst_name_norm) && !is_ipv6(dst_name_norm) && match(dst_name_norm, fqdn_re)
+      keep_dst_name = if dst_ip_ok { dst_name_valid_fqdn && !is_sentinel } else { dst_name_valid_fqdn }
+
+      dns_src_present = exists(doc.dst_name_source) && doc.dst_name_source != null && doc.dst_name_source != ""
+      dns_src_str = if dns_src_present && is_string(doc.dst_name_source) { string!(doc.dst_name_source) } else { "" }
+      bad_dns_src = (dns_src_present && !(dns_src_str == "sniff" || dns_src_str == "dns" || dns_src_str == "none")) ||
+                    (keep_dst_name && !is_sentinel && dns_src_str == "none") ||
+                    (keep_dst_name && is_sentinel && dns_src_present && dns_src_str != "none") ||
+                    (!dst_name_present && dns_src_present && dns_src_str != "none")
+
+      partial_present = exists(doc.partial) && doc.partial != null
+      bad_partial = partial_present && !is_boolean(doc.partial)
+      partial_val = if partial_present && is_boolean(doc.partial) { bool!(doc.partial) } else { false }
+
+      pid_present = exists(doc.pid) && doc.pid != null
+      pid_val = if pid_present && is_integer(doc.pid) { int!(doc.pid) } else { -1 }
+      bad_pid = pid_present && (!is_integer(doc.pid) || pid_val < 0)
+
+      si_present = exists(doc.src_ip) && doc.src_ip != null && doc.src_ip != ""
+      si = if si_present && is_string(doc.src_ip) { string!(doc.src_ip) } else { "" }
+      bad_src_ip = si_present && !(is_ipv4(si) || is_ipv6(si))
+
+      sp_present = exists(doc.src_port) && doc.src_port != null
+      sp = if sp_present && is_integer(doc.src_port) { int!(doc.src_port) } else { -1 }
+      bad_src_port = sp_present && (sp < 0 || sp > 65535)
+
+      lp_present = exists(doc.local_port) && doc.local_port != null
+      lp = if lp_present && is_integer(doc.local_port) { int!(doc.local_port) } else { -1 }
+      bad_local_port = lp_present && (lp < 0 || lp > 65535)
+
+      oc_present = exists(doc.outer_conn_id) && doc.outer_conn_id != null && doc.outer_conn_id != ""
+      oc = if oc_present && is_string(doc.outer_conn_id) { string!(doc.outer_conn_id) } else { "" }
+      oc_i, oc_err = parse_int(oc, base: 10)
+      bad_outer_cid = oc_present && !(match(oc, r'^\d{1,10}$') && oc_err == null && oc_i >= 0 && oc_i <= 4294967295)
+
+      pp_present = exists(doc.process_path) && doc.process_path != null
+      bad_pp_type = pp_present && !is_string(doc.process_path)
+      ou_present = exists(doc.os_user) && doc.os_user != null
+      bad_ou_type = ou_present && !is_string(doc.os_user)
+      cg_present = exists(doc.cgroup) && doc.cgroup != null
+      bad_cg_type = cg_present && !is_string(doc.cgroup)
+      iu_present = exists(doc.inbound_user) && doc.inbound_user != null
+      bad_iu_type = iu_present && !is_string(doc.inbound_user)
+
+      net_present = exists(doc.network)
+      net_str = if net_present && is_string(doc.network) { downcase(string!(doc.network)) } else { "" }
+      bad_net_type = net_present && (!is_string(doc.network) || strip_whitespace(net_str) == "")
+
+      # Per contract §§ 4.1 and 5.2, `dst_name_source = "dns"` is reserved strictly
+      # for shipper DNS cache evidence (matching `dst_ip` + in-TTL lookup). Never trust
+      # an unverified producer `dst_name_source = "dns"` claim directly: without `dst_ip`
+      # it rejects; with `dst_ip` it omits `dst_name` so `proxy_dns_cache` verifies it.
+      claimed_dns = keep_dst_name && !is_sentinel && dns_src_str == "dns"
+      emit_dst_name = keep_dst_name && !claimed_dns
+
+      is_destless_packet = (!net_present || net_str == "udp") && dst_port_present && dst_port_is_int && dst_port == 0 && !dst_ip_present && (!dst_name_present || is_sentinel)
+      common_invalid = !ver_ok || !conn_id_ok || bad_tags || bad_dst_port_type || bad_net_type ||
+                       bad_dst_ip || bad_dst_name_type || bad_dns_src ||
+                       bad_partial || bad_pid || bad_src_ip || bad_src_port || bad_local_port || bad_outer_cid ||
+                       bad_pp_type || bad_ou_type || bad_cg_type || bad_iu_type
+
+      if !common_invalid && is_destless_packet {
+        # Explicit destination-less UDP multiplex/UoT packet socket (`network` omitted
+        # as on `sing-box-sor` `sor.31` or `"udp"`, explicit `dst_port == 0`, no
+        # dst_ip/FQDN, and non-contradictory dst_name_source) has no per-connection
+        # destination under contract § 4.1; ignore cleanly in lockstep with
+        # destination-less text `outbound packet connection` lines.
+        . = { "_proxy_kind": "ignore" }
+      } else if common_invalid || dst_port < 1 || dst_port > 65535 || (!dst_ip_ok && !emit_dst_name) {
         . = {
           "_proxy_kind": "rejected",
           "_metric_source": source_label,
         }
       } else {
+        is_single_label_dst = match(dst_name_norm, single_label_re) && match(dst_name_norm, r'[a-z]')
+        native_open_countable = !(is_sentinel || is_single_label_dst)
         ev = {
           "_proxy_kind": "structured_conn",
           "_metric_source": source_label,
+          "_native_open_countable": native_open_countable,
           "host": host_cfg,
           "class": class_cfg,
           "boot_id": boot_id,
@@ -74,108 +228,561 @@ if rt_err != null || rt_us <= 0 {
           "_time": time_utc,
           "_open_ts_us": rt_us_str,
           "_ts_s": ts_secs,
+          "_ts_us": rt_us,
           "conn_origin": "structured",
           "inbound": inbound,
           "outbound": outbound,
           "dst_port": dst_port,
-          "partial": bool(doc.partial) ?? false,
+          "partial": partial_val,
         }
-        if dst_ip_ok { ev.dst_ip = dst_ip }
-        if dst_name_ok {
-          ev.dst_name = dst_name
-          src_kind = string(doc.dst_name_source) ?? "sniff"
-          ev.dst_name_source = if src_kind == "dns" { "dns" } else { "sniff" }
+        if dst_ip_ok { ev.dst_ip = dst_ip_str }
+        if emit_dst_name {
+          ev.dst_name = dst_name_norm
+          if is_sentinel {
+            ev.dst_name_source = "none"
+          } else {
+            ev.dst_name_source = "sniff"
+          }
         } else {
           ev.dst_name_source = "none"
+          if claimed_dns {
+            ev._claimed_dns_name = dst_name_norm
+          } else if dns_src_str == "dns" {
+            ev.partial = true
+          }
         }
-        raw_pp = strip_whitespace(string(doc.process_path) ?? "")
+        raw_pp = if pp_present { string!(doc.process_path) } else { "" }
         if raw_pp != "" {
-          # Strip any command arguments after whitespace so argv never leaves the host (contract § 1, review F16).
-          pp_toks = split(raw_pp, r'\s+', limit: 2)
-          pp = string(pp_toks[0]) ?? ""
-          if starts_with(pp, "/") && !match(pp, r'[\s\x00-\x1f]') {
-            ev.process_path = pp
-            pm, pm_err = parse_regex(pp, r'/profiles/(?P<profile>[^/\s]+)/')
-            if pm_err == null && is_string(pm.profile) && match(string!(pm.profile), r'^[a-zA-Z0-9._-]+$') {
+          # Strip Linux trailing ` (deleted)` once while preserving executable path bytes (including trailing spaces).
+          pp = replace(raw_pp, r' \(deleted\)$', "")
+          if starts_with(pp, "/") {
+            # Extract UCC profile from the strict clean prefix BEFORE URL/argv screening or control-byte sanitization,
+            # so a hostile suffix (`#`, `?`, ` -x`, positional args, control bytes) omits/sanitizes process_path with
+            # partial=true without stripping UCC profile attribution.
+            pm, pm_err = parse_regex(pp, r'^/(?:home/[A-Za-z0-9._-]+|root)/\.local/share/ucc/profiles/(?P<profile>[a-z0-9][a-z0-9_-]{0,63})/')
+            if pm_err == null && is_string(pm.profile) {
               ev.profile = string!(pm.profile)
             }
           }
+          # Reject URL-shaped or CLI-argv-shaped process_path values (contract § 1, A03, DM09), including
+          # NUL-delimited `/proc/<pid>/cmdline` argv or control-byte-delimited flags/args, while keeping
+          # valid spaced executable paths such as `/Applications/Google Chrome.app/...` or `/opt/Client - Beta/...`.
+          pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+          pp_ctrl_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin)/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+          # Strip at most one remaining literal ` (deleted)` BEFORE control-byte expansion so a legitimate
+          # `/bin/app (deleted) (deleted)` -> `/bin/app (deleted)` passes while `/usr/bin/python3\x01(deleted)`
+          # still expands to `/usr/bin/python3 (deleted)` and is caught by `pp_bin_arg_re`.
+          pp_nodel = replace(pp, r' \(deleted\)$', "")
+          pp_ctrl_spaced = replace(pp, r'[\x00-\x1f\x7f]', " ")
+          pp_nodel_ctrl_spaced = replace(pp_nodel, r'[\x00-\x1f\x7f]', " ")
+          if !starts_with(pp, "/") || match(pp, r'\x00') || match(pp, pp_bad_re) || match(pp_nodel, pp_bin_arg_re) || match(pp_ctrl_spaced, pp_ctrl_bad_re) || match(pp_nodel_ctrl_spaced, pp_bin_arg_re) {
+            ev.partial = true
+          } else if !match(pp, r'[\x01-\x1f\x7f]') {
+            ev.process_path = pp
+          } else {
+            ev.process_path = replace(pp, r'[\x01-\x1f\x7f]', "?")
+            ev.partial = true
+          }
         }
-        if pr != "" { ev.profile = pr }
-        ou = string(doc.os_user) ?? ""
-        if ou != "" { ev.os_user = ou }
-        pid_v = int(doc.pid) ?? 0
-        if pid_v > 0 { ev.pid = pid_v }
-        cg = string(doc.cgroup) ?? ""
-        if cg != "" { ev.cgroup = cg }
-        iu = string(doc.inbound_user) ?? ""
-        if iu != "" { ev.inbound_user = iu }
-        si = string(doc.src_ip) ?? ""
-        if si != "" && (is_ipv4(si) || is_ipv6(si)) {
-          ev.src_ip = si
+        raw_ou = if ou_present { string!(doc.os_user) } else { "" }
+        if raw_ou != "" {
+          if match(raw_ou, tag_url_re) || match(raw_ou, r'\x00') {
+            ev.partial = true
+          } else if match(raw_ou, r'[\x01-\x1f\x7f]') {
+            ev.os_user = replace(raw_ou, r'[\x01-\x1f\x7f]', "?")
+            ev.partial = true
+          } else {
+            ev.os_user = raw_ou
+          }
         }
-        sp = int(doc.src_port) ?? 0
+        if pid_present && pid_val > 0 { ev.pid = pid_val }
+        raw_cg = if cg_present { string!(doc.cgroup) } else { "" }
+        cg = replace(raw_cg, r'^0::', "")
+        if cg != "" {
+          # Require a clean `/`-rooted cgroup path/unit (no URL scheme, `?`, `#`, raw `\`, or whitespace; A03),
+          # while allowing canonical systemd `\x[0-9a-f]{2}` hex escapes (e.g. `system-sshd\x2dvsock.slice`).
+          cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+          cg_norm = replace(cg, r'\\x[0-9a-f]{2}', "_")
+          if !starts_with(cg, "/") || match(cg, r'\x00') || match(cg_norm, cg_bad_re) {
+            ev.partial = true
+          } else if match(cg, r'[\x01-\x1f\x7f]') {
+            ev.cgroup = replace(cg, r'[\x01-\x1f\x7f]', "?")
+            ev.partial = true
+          } else {
+            ev.cgroup = cg
+          }
+        }
+        raw_iu = if iu_present { string!(doc.inbound_user) } else { "" }
+        if raw_iu != "" {
+          if match(raw_iu, tag_url_re) || match(raw_iu, r'\x00') {
+            ev.partial = true
+          } else if match(raw_iu, r'[\x01-\x1f\x7f]') {
+            ev.inbound_user = replace(raw_iu, r'[\x01-\x1f\x7f]', "?")
+            ev.partial = true
+          } else {
+            ev.inbound_user = raw_iu
+          }
+        }
+        if si_present { ev.src_ip = si }
         if sp >= 1 && sp <= 65535 { ev.src_port = sp }
-        oc = string(doc.outer_conn_id) ?? ""
-        if match(oc, r'^\d+$') { ev.outer_conn_id = oc }
-        lp = int(doc.local_port) ?? 0
+        if oc_present { ev.outer_conn_id = oc }
         if lp >= 1 && lp <= 65535 { ev.local_port = lp }
         . = ev
       }
     }
+  }
+} else {
+  # Proxy unit regular text channel (same linear FIFO stream as sing-box-conn):
+  # 1) Strictly anchored TRACE|DEBUG|INFO dns: exchanged|cached|refreshed A|AAAA answer
+  # 2) Strictly anchored ERROR conn-log: drop/error warning (unmatched conn-log: errors -> rejected)
+  # 3) Strictly anchored TRACE|DEBUG|INFO outbound connection open -> text_open fallback detector
+  # 4) All other text lines ignored cleanly.
+  # Limit ANSI SGR stripping strictly to recognized leading logger prefix/level and
+  # optional `[conn_id duration]` decoration; never strip ANSI escapes inside tags,
+  # destinations, or process paths (A13, contract § 1).
+  orig_text_msg = strip_whitespace(string(.message) ?? "")
+  hdr_ansi, hdr_ansi_err = parse_regex(
+    orig_text_msg,
+    r'^(?P<hdr>(?:\x1b\[[0-9;]*m)*(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\x1b\[[0-9;]*m)*\s+)?(?:\x1b\[[0-9;]*m)*(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\x1b\[[0-9;]*m)*(?:\[\d+\])?(?:\x1b\[[0-9;]*m)*\s+(?:(?:\x1b\[[0-9;]*m)*\[(?:\x1b\[[0-9;]*m)*\d+(?:\x1b\[[0-9;]*m)*\s+(?:[^\x00-\x1f\x7f\]]|\x1b\[[0-9;]*m)+\](?:\x1b\[[0-9;]*m)*\s+)?)(?P<body>.+)$'
+  )
+  raw_msg = if hdr_ansi_err == null {
+    strip_ansi_escape_codes(string!(hdr_ansi.hdr)) + string!(hdr_ansi.body)
   } else {
-    # Non-JSON line in structured mode: allow DNS answer lines for cache, reject unknown formats.
-    dns_a, dns_a_err = parse_regex(
+    orig_text_msg
+  }
+  dns_m, dns_err = parse_regex(
+    raw_msg,
+    r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?dns:\s+(?:exchanged|cached|refreshed)\s+(?P<rtype>A|AAAA)\s+(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.?\s+(?P<ttl>[0-9]+)\s+IN\s+(?P<rtype2>A|AAAA)\s+(?P<ip>[^\x00-\x1f\x7f\s]+)$'
+  )
+  if dns_err == null {
+    rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+    rt_us, rt_err = parse_int(rt_us_str, base: 10)
+    dns_ts_ok = false
+    if rt_err == null && rt_us > 0 {
+      _, dns_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
+      dns_ts_ok = dns_ts_err == null
+    }
+    rtype = string!(dns_m.rtype)
+    rtype2 = string!(dns_m.rtype2)
+    fqdn = downcase(string!(dns_m.fqdn))
+    ip_str = string!(dns_m.ip)
+    ttl_raw, ttl_err = parse_int(dns_m.ttl, base: 10)
+    valid_ttl = ttl_err == null && ttl_raw >= 0 && ttl_raw <= 4294967295
+    valid_fqdn = fqdn != "invalid.invalid" && length(fqdn) <= 253 && !match(fqdn, r'[a-z0-9-]{64}') && !is_ipv4(fqdn) && !is_ipv6(fqdn) && match(fqdn, fqdn_re)
+    valid_ip = (rtype == "A" && rtype2 == "A" && is_ipv4(ip_str)) || (rtype == "AAAA" && rtype2 == "AAAA" && is_ipv6(ip_str))
+    if dns_ts_ok && valid_fqdn && valid_ip && valid_ttl {
+      ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+      . = {
+        "_proxy_kind": "dns_answer",
+        "_metric_source": source_label,
+        "boot_id": boot_id,
+        "_dns_ip": ip_str,
+        "_dns_fqdn": fqdn,
+        "_dns_ttl": ttl_clamped,
+        "_dns_ts_us": rt_us,
+      }
+    } else {
+      . = { "_proxy_kind": "ignore" }
+    }
+  } else {
+    warn_m, warn_err = parse_regex(
       raw_msg,
-      r'dns:\s+(?:exchanged|cached|refreshed)\s+(?P<rtype>A|AAAA)\s+(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.?\s+(?P<ttl>[0-9]+)\s+IN\s+(?P<rtype2>A|AAAA)\s+(?P<ip>[^\x00-\x1f\x7f\s]+)$'
+      r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?conn-log:\s+conn_log\s+(?P<kind>open failed|encode failed|write failed|queue overflow)(?::\s+.*?)?\s+\(dropped_delta=(?P<delta>\d+),\s+dropped=\d+,\s+write_errors=\d+\)$'
     )
-    if dns_a_err == null {
-      rtype = string!(dns_a.rtype)
-      rtype2 = string!(dns_a.rtype2)
-      fqdn = downcase(string!(dns_a.fqdn))
-      ip_str = string!(dns_a.ip)
-      ttl_raw, ttl_err = parse_int(dns_a.ttl, base: 10)
-      valid_ttl = ttl_err == null && ttl_raw >= 0 && ttl_raw <= 4294967295
-      valid_fqdn = fqdn != "invalid.invalid" && length(fqdn) <= 253 && !match(fqdn, r'[a-z0-9-]{64}') && !is_ipv4(fqdn) && !is_ipv6(fqdn) && !match(fqdn, r'\.\d+$') && match(fqdn, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
-      valid_ip = (rtype == "A" && rtype2 == "A" && is_ipv4(ip_str)) || (rtype == "AAAA" && rtype2 == "AAAA" && is_ipv6(ip_str))
-      if valid_fqdn && valid_ip && valid_ttl {
-        ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+    if warn_err == null {
+      d, d_err = parse_int(warn_m.delta, base: 10)
+      if d_err != null || d < 0 {
         . = {
-          "_proxy_kind": "dns_answer",
-          "_metric_source": source_label,
-          "boot_id": boot_id,
-          "_dns_ip": ip_str,
-          "_dns_fqdn": fqdn,
-          "_dns_ttl": ttl_clamped,
-          "_dns_ts_us": rt_us,
-          "_dns_ts_s": ts_secs,
-        }
-      } else if valid_ip && valid_ttl &&
-                (fqdn == "invalid.invalid" ||
-                 (length(fqdn) <= 253 && !contains(fqdn, "..") && !match(fqdn, r'[^.]{64}') &&
-                  match(fqdn, r'^[a-z0-9_*][a-z0-9._*-]*$'))) {
-        . = {
-          "_proxy_kind": "expected_drop",
+          "_proxy_kind": "rejected",
           "_metric_source": source_label,
         }
+      } else {
+        kind = string!(warn_m.kind)
+        is_sink_err = kind != "queue overflow"
+        if d > 0 || is_sink_err {
+          out_w = {
+            "_proxy_kind": "connlog_warn",
+            "connlog_dropped_delta": d,
+          }
+          if is_sink_err {
+            out_w.connlog_write_error = 1
+          }
+          . = out_w
+        } else {
+          . = { "_proxy_kind": "ignore" }
+        }
+      }
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?conn-log:') {
+      . = {
+        "_proxy_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?router:\s+found process path:') {
+      # Route truncated/malformed/ambiguous `router: found process path:` stdout lines
+      # to `rejected` while ignoring complete well-formed `sing-box` INFO process-path lines.
+      orig_msg = string(.message) ?? ""
+      raw_pp_parts = split(orig_msg, "found process path:", limit: 2)
+      raw_pp_tail = if length(raw_pp_parts) == 2 { replace(string!(raw_pp_parts[1]), r'[\r\n]+$', "") } else { "" }
+      raw_pp_ok = length(raw_pp_parts) == 2 && !match(raw_pp_tail, r'[\x00-\x1f\x7f]')
+      pp_m, pp_err = parse_regex(
+        raw_msg,
+        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+router:\s+found process path:\s+(?P<path>/[^\x00-\x1f\x7f\t\r\n]+?),\s+(?:user:\s+[a-zA-Z0-9._-]+|user id:\s+-?\d+)$'
+      )
+      valid_pp = raw_pp_ok && pp_err == null && !match(string!(pp_m.path), r',\s+(?:user|user id):')
+      if valid_pp {
+        . = { "_proxy_kind": "ignore" }
       } else {
         . = {
           "_proxy_kind": "rejected",
           "_metric_source": source_label,
         }
       }
-    } else if match(raw_msg, r'dns:\s+(?:exchanged|cached|refreshed)\s+(?:OPT|CNAME|DNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY|CAA)\b') ||
-              match(raw_msg, r'inbound DNS packet from\s+') ||
-              match(raw_msg, r'sing-box started\b') {
-      . = {
-        "_proxy_kind": "expected_drop",
-        "_metric_source": source_label,
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+(?:inbound|outbound|endpoint)/') {
+      # Unified keyed connection-family parser: match prefix up to `[` and split once on
+      # the first `]: ` (no `.*?` backtracking into the body), recognizing the keyed
+      # connection family before parsing tag & destination so malformed opens (missing `]`,
+      # missing tag, invalid port) classify as `rejected` while valid close/packet/inbound
+      # controls stay `ignore` and valid outbound/endpoint opens classify as `text_open`.
+      kf_m, kf_err = parse_regex(
+        raw_msg,
+        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+\[(?P<cid>\d+)\s+[^\]]+\]\s+(?P<dir>inbound|outbound|endpoint)/(?P<after>.+)$'
+      )
+      if kf_err != null {
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        kf_cid = string!(kf_m.cid)
+        kf_cid_i, kf_cid_err = parse_int(kf_cid, base: 10)
+        kf_cid_ok = match(kf_cid, r'^\d{1,10}$') && kf_cid_err == null && kf_cid_i >= 0 && kf_cid_i <= 4294967295
+        kf_dir = string!(kf_m.dir)
+        kf_after = string!(kf_m.after)
+
+        kf_has_tag_pair = false
+        kf_tag = ""
+        kf_rest = ""
+        kf_open, kf_open_err = parse_regex(kf_after, r'^[^\s\[:]+\[(?P<tail>.*)$')
+        if kf_open_err == null {
+          kf_parts = split(string!(kf_open.tail), "]: ", limit: 2)
+          if length(kf_parts) == 2 {
+            kf_has_tag_pair = true
+            kf_tag = string!(kf_parts[0])
+            kf_rest = strip_whitespace(string!(kf_parts[1]))
+          }
+        }
+        if !kf_has_tag_pair {
+          kf_cparts = split(kf_after, ": ", limit: 2)
+          if length(kf_cparts) == 2 {
+            kf_rest = strip_whitespace(string!(kf_cparts[1]))
+          }
+          if kf_rest == "" {
+            # Detect recognizable connection bodies preceded by malformed tag framing
+            # such as `]:` (missing space) or `]  ` (missing colon) so malformed opens
+            # classify as `rejected` instead of falling silently to `ignore` (A12).
+            mf_m, mf_err = parse_regex(
+              kf_after,
+              r'^[^\s\[:]+(?:\[[^\n]*\]|[^\s:]*)?(?::\s*|\s+)(?P<body>(?:\[[^\]]+\]\s+)?(?:(?:inbound|outbound|output)\s+)?(?:redirect\s+)?(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?(?:DNS\s+)?(?:packet\s+)?connection\b.*)$'
+            )
+            if mf_err == null {
+              kf_rest = strip_whitespace(string!(mf_m.body))
+            }
+          }
+        }
+
+        is_conn_family = match(
+          kf_rest,
+          r'^(?:\[[^\]]+\]\s+)?(?:(?:inbound|outbound|output)\s+)?(?:redirect\s+)?(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?(?:DNS\s+)?(?:packet\s+)?connection\b'
+        )
+        if !is_conn_family {
+          . = { "_proxy_kind": "ignore" }
+        } else {
+          kf_tag_ok = kf_has_tag_pair && strip_whitespace(kf_tag) != "" && !match(kf_tag, tag_bad_re) && !contains(kf_tag, ": ") && match(kf_tag, tag_balanced_brackets_re)
+          kf_kind = "rejected"
+          if kf_cid_ok && kf_tag_ok {
+            if match(kf_rest, r'^(?:\[[^\]]+\]\s+)?connection\s+(?:closed|finished)(?::\s+.*)?$') {
+              kf_kind = "ignore"
+            } else if kf_dir == "outbound" || kf_dir == "endpoint" {
+              if (kf_dir == "outbound" && match(kf_rest, r'^outbound\s+(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?packet\s+connection$')) ||
+                 (kf_dir == "endpoint" && match(kf_rest, r'^(?:outbound|output)\s+(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?packet\s+connection$')) {
+                kf_kind = "ignore"
+              } else {
+                to_m, to_err = if kf_dir == "outbound" {
+                  parse_regex(
+                    kf_rest,
+                    r'^(?:outbound\s+(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?(?:packet\s+)?)?connection\s+to\s+(?P<dest>\S+)$'
+                  )
+                } else {
+                  parse_regex(
+                    kf_rest,
+                    r'^(?:outbound|output)\s+(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?(?:packet\s+)?connection\s+to\s+(?P<dest>\S+)$'
+                  )
+                }
+                if to_err == null {
+                  to_dest = string!(to_m.dest)
+                  if starts_with(to_dest, "[") {
+                    to6, to6_err = parse_regex(to_dest, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                    if to6_err == null {
+                      to_p = parse_int(to6.port, base: 10) ?? 0
+                      if is_ipv6(string!(to6.ip)) && to_p >= 1 && to_p <= 65535 {
+                        kf_kind = "text_open"
+                      }
+                    }
+                  } else {
+                    to4, to4_err = parse_regex(to_dest, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
+                    if to4_err == null {
+                      to_h = string!(to4.host)
+                      to_p = parse_int(to4.port, base: 10) ?? 0
+                      if to_p >= 1 && to_p <= 65535 {
+                        if is_ipv4(to_h) {
+                          kf_kind = "text_open"
+                        } else {
+                          to_dh = downcase(replace(to_h, r'\.$', ""))
+                          if to_dh != "invalid.invalid" && length(to_dh) <= 253 && !match(to_dh, r'[a-z0-9-]{64}') && !is_ipv4(to_dh) && !is_ipv6(to_dh) && match(to_dh, fqdn_re) {
+                            kf_kind = "text_open"
+                          } else if to_dh == "invalid.invalid" || (match(to_dh, single_label_re) && match(to_dh, r'[a-z]')) {
+                            # Syntactically valid bare single-label hostnames and invalid.invalid
+                            # sentinel are ignored (neither rejected nor text_open) so IP-backed
+                            # structured_conn events never poison hb.rejected and non-IP single-label
+                            # opens never trigger false structured_shortfall.
+                            kf_kind = "ignore"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } else if kf_dir == "inbound" {
+              if match(kf_rest, r'^(?:\[[^\]]+\]\s+)?inbound\s+(?:multiplex|(?:legacy\s+)?UoT(?:\s+connect)?)\s+(?:packet\s+)?connection$') {
+                kf_kind = "ignore"
+              } else {
+                in_m, in_err = parse_regex(
+                  kf_rest,
+                  r'^(?:\[[^\]]+\]\s+)?inbound\s+(?:redirect\s+)?(?:multiplex\s+|(?:legacy\s+)?UoT\s+(?:connect\s+)?)?(?:DNS\s+)?(?:packet\s+)?connection(?:\s+from\s+(?P<src>\S+)(?:\s+to\s+(?P<dst1>\S+))?|\s+to\s+(?P<dst2>\S+))$'
+                )
+                if in_err == null {
+                  in_src_ok = true
+                  if is_string(in_m.src) && string!(in_m.src) != "" {
+                    in_src_ok = false
+                    in_src = string!(in_m.src)
+                    if starts_with(in_src, "[") {
+                      is6, is6_err = parse_regex(in_src, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                      if is6_err == null {
+                        is_p = parse_int(is6.port, base: 10) ?? 0
+                        if is_ipv6(string!(is6.ip)) && is_p >= 1 && is_p <= 65535 {
+                          in_src_ok = true
+                        }
+                      }
+                    } else {
+                      is4, is4_err = parse_regex(in_src, r'^(?P<ip>[^:\s]+):(?P<port>\d+)$')
+                      if is4_err == null {
+                        is_p = parse_int(is4.port, base: 10) ?? 0
+                        if is_ipv4(string!(is4.ip)) && is_p >= 1 && is_p <= 65535 {
+                          in_src_ok = true
+                        }
+                      }
+                    }
+                  }
+                  in_dst = if is_string(in_m.dst1) && string!(in_m.dst1) != "" {
+                    string!(in_m.dst1)
+                  } else if is_string(in_m.dst2) && string!(in_m.dst2) != "" {
+                    string!(in_m.dst2)
+                  } else {
+                    ""
+                  }
+                  in_dst_ok = true
+                  if in_dst != "" {
+                    in_dst_ok = false
+                    if in_dst == ":0" || in_dst == "sp.v2.udp-over-tcp.arpa:0" || in_dst == "sp.udp-over-tcp.arpa:0" {
+                      in_dst_ok = true
+                    } else if starts_with(in_dst, "[") {
+                      id6, id6_err = parse_regex(in_dst, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                      if id6_err == null {
+                        id_p = parse_int(id6.port, base: 10) ?? 0
+                        if is_ipv6(string!(id6.ip)) && id_p >= 1 && id_p <= 65535 {
+                          in_dst_ok = true
+                        }
+                      }
+                    } else {
+                      id4, id4_err = parse_regex(in_dst, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
+                      if id4_err == null {
+                        id_h = string!(id4.host)
+                        id_p = parse_int(id4.port, base: 10) ?? 0
+                        if id_p >= 1 && id_p <= 65535 {
+                          if is_ipv4(id_h) {
+                            in_dst_ok = true
+                          } else {
+                            id_dh = downcase(replace(id_h, r'\.$', ""))
+                            if id_dh == "invalid.invalid" || (length(id_dh) <= 253 && !match(id_dh, r'[a-z0-9-]{64}') && !is_ipv4(id_dh) && !is_ipv6(id_dh) && (match(id_dh, fqdn_re) || (match(id_dh, single_label_re) && match(id_dh, r'[a-z]')))) {
+                              in_dst_ok = true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if in_src_ok && in_dst_ok {
+                    kf_kind = "ignore"
+                  }
+                }
+              }
+            }
+          }
+          if kf_kind == "text_open" {
+            rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+            rt_us, rt_err = parse_int(rt_us_str, base: 10)
+            out_open = {
+              "_proxy_kind": "text_open",
+              "_metric_source": source_label,
+              "conn_id": kf_cid,
+            }
+            if rt_err == null && rt_us > 0 {
+              out_open._ts_s = to_int(rt_us / 1000000)
+            }
+            . = out_open
+          } else if kf_kind == "ignore" {
+            . = { "_proxy_kind": "ignore" }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        }
+      }
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+connection:\s+open\s+(?:packet\s+)?connection\s+to\s+') {
+      # Keyed outbound dial failure: `sing-box-sor` logs `outbound connection to ...`
+      # on dial attempt and only emits `sing-box-conn` JSON after the dial succeeds.
+      # Emit validated failed outbound dials with `conn_id` for strict `(source, conn_id)`
+      # correlation in `proxy_dial_err_corr` against counted `text_open` events.
+      de_m, de_err = parse_regex(
+        raw_msg,
+        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[(?P<cid>\d+)\s+[^\]]+\]\s+connection:\s+open\s+(?:packet\s+)?connection\s+to\s+(?P<dest>\[[^\]]+\](?::\d+)?|\S+)\s+using\s+(?:outbound|endpoint)/[^\s\[:]+\[(?P<tail>.+)$'
+      )
+      de_ok = false
+      de_cid = ""
+      if de_err == null {
+        de_cid = string!(de_m.cid)
+        de_cid_i, de_cid_err = parse_int(de_cid, base: 10)
+        de_cid_ok = match(de_cid, r'^\d{1,10}$') && de_cid_err == null && de_cid_i >= 0 && de_cid_i <= 4294967295
+        de_parts = split(string!(de_m.tail), "]: ", limit: 2)
+        de_tag = if length(de_parts) == 2 { string!(de_parts[0]) } else { "" }
+        de_reason = if length(de_parts) == 2 { strip_whitespace(string!(de_parts[1])) } else { "" }
+        de_tag_ok = length(de_parts) == 2 && strip_whitespace(de_tag) != "" && !match(de_tag, tag_bad_re) && !contains(de_tag, ": ") && match(de_tag, tag_balanced_brackets_re) && de_reason != ""
+        if de_cid_ok && de_tag_ok {
+          de_dest = string!(de_m.dest)
+          if starts_with(de_dest, "[") {
+            if ends_with(de_dest, "]") {
+              # Resolved IP slice emitted after DNS resolution, e.g. `[45.79.9.117]`,
+              # `[23.157.120.14,2602:fa69:1:1::14]` (`sing-box` comma-joined), or `[45.79.9.117 2606:4700::1]`.
+              de_inner = slice!(de_dest, 1, length(de_dest) - 1)
+              if de_inner != "" {
+                de_addrs = split(de_inner, r'(?:, |[, ])')
+                all_ips = length(de_addrs) > 0
+                for_each(de_addrs) -> |_i, addr| {
+                  if !(is_ipv4(addr) || is_ipv6(addr)) {
+                    all_ips = false
+                  }
+                }
+                if all_ips {
+                  de_ok = true
+                }
+              }
+            } else {
+              de6, de6_err = parse_regex(de_dest, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+              if de6_err == null {
+                de_p = parse_int(de6.port, base: 10) ?? 0
+                if is_ipv6(string!(de6.ip)) && de_p >= 1 && de_p <= 65535 {
+                  de_ok = true
+                }
+              }
+            }
+          } else {
+            de4, de4_err = parse_regex(de_dest, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
+            if de4_err == null {
+              de_h = string!(de4.host)
+              de_p = parse_int(de4.port, base: 10) ?? 0
+              if de_p >= 1 && de_p <= 65535 {
+                if is_ipv4(de_h) {
+                  de_ok = true
+                } else {
+                  de_dh = downcase(replace(de_h, r'\.$', ""))
+                  if de_dh != "invalid.invalid" && length(de_dh) <= 253 && !match(de_dh, r'[a-z0-9-]{64}') && !is_ipv4(de_dh) && !is_ipv6(de_dh) && match(de_dh, fqdn_re) {
+                    de_ok = true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if de_ok {
+        rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+        rt_us, rt_err = parse_int(rt_us_str, base: 10)
+        out_de = {
+          "_proxy_kind": "text_dial_error",
+          "_metric_source": source_label,
+          "conn_id": de_cid,
+        }
+        if rt_err == null && rt_us > 0 {
+          out_de._ts_s = to_int(rt_us / 1000000)
+        }
+        . = out_de
+      } else {
+        . = { "_proxy_kind": "ignore" }
+      }
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+connection:\s+listen\s+packet\s+connection\s+using\s+') {
+      # Keyed UDP proxy outbound packet dial failure (e.g. shadowsocks UoT/multiplex,
+      # anytls, vless, socks): correlated by `(source, conn_id)` in `proxy_dial_err_corr`
+      # so only failures backed by a counted `text_open` (never destination-less packet
+      # sockets) increment `obs_structured_text_dial_errors_total`.
+      lp_m, lp_err = parse_regex(
+        raw_msg,
+        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[(?P<cid>\d+)\s+[^\]]+\]\s+connection:\s+listen\s+packet\s+connection\s+using\s+(?:using\s+)?(?:outbound|endpoint)/[^\s\[:]+\[(?P<tail>.+)$'
+      )
+      lp_ok = false
+      lp_cid = ""
+      if lp_err == null {
+        lp_cid = string!(lp_m.cid)
+        lp_cid_i, lp_cid_err = parse_int(lp_cid, base: 10)
+        lp_cid_ok = match(lp_cid, r'^\d{1,10}$') && lp_cid_err == null && lp_cid_i >= 0 && lp_cid_i <= 4294967295
+        lp_parts = split(string!(lp_m.tail), "]: ", limit: 2)
+        lp_tag = if length(lp_parts) == 2 { string!(lp_parts[0]) } else { "" }
+        lp_reason = if length(lp_parts) == 2 { strip_whitespace(string!(lp_parts[1])) } else { "" }
+        lp_tag_ok = length(lp_parts) == 2 && strip_whitespace(lp_tag) != "" && !match(lp_tag, tag_bad_re) && !contains(lp_tag, ": ") && match(lp_tag, tag_balanced_brackets_re) && lp_reason != ""
+        if lp_cid_ok && lp_tag_ok {
+          lp_ok = true
+        }
+      }
+      if lp_ok {
+        rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+        rt_us, rt_err = parse_int(rt_us_str, base: 10)
+        out_lp = {
+          "_proxy_kind": "text_dial_error",
+          "_metric_source": source_label,
+          "conn_id": lp_cid,
+        }
+        if rt_err == null && rt_us > 0 {
+          out_lp._ts_s = to_int(rt_us / 1000000)
+        }
+        . = out_lp
+      } else {
+        . = { "_proxy_kind": "ignore" }
+      }
+    } else if (string(._TRANSPORT) ?? "") == "journal" && starts_with(raw_msg, "{") {
+      mis_doc, mis_err = parse_json(raw_msg)
+      if mis_err == null && is_object(mis_doc) && exists(mis_doc.conn_log_v) {
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
+        . = { "_proxy_kind": "ignore" }
       }
     } else {
-      . = {
-        "_proxy_kind": "rejected",
-        "_metric_source": source_label,
-      }
+      . = { "_proxy_kind": "ignore" }
     }
   }
 }
