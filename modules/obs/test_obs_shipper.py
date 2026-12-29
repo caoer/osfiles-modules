@@ -555,3 +555,252 @@ def test_parse_proxy_nested_brackets_dname_multiplex_and_redis_pubsub() -> None:
     # Rows 8..12: MUST reject
     for idx in (8, 9, 10, 11, 12):
         assert out[idx]["_proxy_kind"] == "rejected", f"row {idx} must reject, got {out[idx]}"
+
+
+def _run_parse_proxy_structured_vrl(
+    rows: list[dict[str, Any]], *, proxy_source: str = "journald:sing-box-proxy"
+) -> list[dict[str, Any]]:
+    vrl_path = HERE / "vector" / "parse_proxy_structured.vrl"
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-lax-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": "33333333-4444-4555-8666-777777777777",
+        "OBS_PROXY_SOURCE": proxy_source,
+        "OBS_PROXY_MULTI": "1",
+    }
+    inp = "\n".join(json.dumps(r) for r in rows) + "\n"
+    res = subprocess.run(
+        ["vector", "vrl", "--print-object", "--program", str(vrl_path), "--input", "/dev/stdin"],
+        input=inp,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    return [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
+
+
+def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
+    """Verify osfiles >=d6ed7c1e2 sync + outbound/oix catalog + R3-A1 structured DNS parity
+    while preserving multi-proxy _metric_source and _proxy_unit isolation."""
+    boot_hex = "33333333444445558666777777777777"
+    base_us = 1798560000000000
+
+    def rec(msg: str, unit: str, offset: int) -> dict[str, Any]:
+        return {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + offset * 1000),
+            "_SYSTEMD_UNIT": unit,
+            "message": msg,
+        }
+
+    proxy_cases = [
+        # 0: sing-box-oix periodic catalog refresh -> expected_drop
+        (
+            "oix_catalog_live",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                0,
+            ),
+            "expected_drop",
+            "journald:sing-box-oix",
+        ),
+        # 1: d6ed7c1e2 DNS refreshed AAAA max uint32 -> dns_answer
+        (
+            "dns_refreshed_aaaa",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed AAAA v6.example.com. 4294967295 IN AAAA 2001:db8::1",
+                "sing-box-entry.service",
+                1,
+            ),
+            "dns_answer",
+            "journald:sing-box-entry",
+        ),
+        # 2: d6ed7c1e2 non-LDH / RFC 2317 / DNS-SD / client session closing / ConnectAck transient
+        (
+            "dns_ddr_underscore",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: exchanged A _dns.resolver.arpa. 60 IN A 192.0.2.53",
+                "sing-box-entry.service",
+                2,
+            ),
+            "expected_drop",
+            "journald:sing-box-entry",
+        ),
+        (
+            "dns_rfc2317_ptr",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached PTR 10.0/25.2.0.192.in-addr.arpa. 300 IN PTR host.example.org.",
+                "sing-box-entry.service",
+                3,
+            ),
+            "expected_drop",
+            "journald:sing-box-entry",
+        ),
+        (
+            "dns_dnssd_ptr",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: cached PTR _http._tcp.example.org. 60 IN PTR My\\ Printer._http._tcp.example.org.",
+                "sing-box-entry.service",
+                4,
+            ),
+            "expected_drop",
+            "journald:sing-box-entry",
+        ),
+        (
+            "rp_client_session_closing",
+            rec(
+                "+0000 2026-12-29 11:26:06 INFO redis-pubsub client session 42 closing: deliver=12/4096B read=12/4096B sent=8192B acked=8192B",
+                "sing-box-sor-ucc-1.service",
+                5,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_connectack_transient",
+            rec(
+                "+0000 2026-12-29 11:26:38 ERROR inbound/shadowsocks[ss-in]: redis-pubsub publish ConnectAck: read tcp 192.0.2.1:44444->192.0.2.2:6379: connection reset by peer",
+                "sing-box-sor-ucc-1.service",
+                6,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "rp_resolved",
+            rec(
+                "redis-pubsub: resolved redis.internal.example:6379 \u2192 192.0.2.5:6379",
+                "sing-box-sor-ucc-1.service",
+                7,
+            ),
+            "expected_drop",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        # Negative boundaries that MUST reject
+        (
+            "neg_oix_catalog_keyed",
+            rec(
+                "INFO[327704] [12345 0ms] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                8,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_wrong_proto",
+            rec(
+                "INFO[327704] outbound/direct[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                9,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_u32_overflow",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 4294967296 nodes in 21 regions (0 new, 0 left)",
+                "sing-box-oix.service",
+                10,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_oix_catalog_extra",
+            rec(
+                "INFO[327704] outbound/oix[oix]: catalog: 88 nodes in 21 regions (0 new, 0 left) extra",
+                "sing-box-oix.service",
+                11,
+            ),
+            "rejected",
+            "journald:sing-box-oix",
+        ),
+        (
+            "neg_rp_noauth",
+            rec(
+                "+0000 2026-12-29 11:26:37 ERROR inbound/shadowsocks[ss-in]: redis-pubsub publish ConnectAck: NOAUTH Authentication required.",
+                "sing-box-sor-ucc-1.service",
+                12,
+            ),
+            "rejected",
+            "journald:sing-box-sor-ucc-1",
+        ),
+        (
+            "neg_dns_ttl_u32_overflow",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 4294967296 IN A 192.0.2.1",
+                "sing-box-entry.service",
+                13,
+            ),
+            "rejected",
+            "journald:sing-box-entry",
+        ),
+    ]
+    out = _run_parse_proxy_vrl([c[1] for c in proxy_cases], proxy_source="journald:sing-box-proxy")
+    assert len(out) == len(proxy_cases)
+    for (name, _, exp_kind, exp_src), got in zip(proxy_cases, out):
+        assert got["_proxy_kind"] == exp_kind, f"{name}: expected {exp_kind}, got {got}"
+        assert got["_metric_source"] == exp_src, f"{name}: expected {exp_src}, got {got}"
+    assert out[1]["_dns_ttl"] == 3600 and out[1]["_proxy_unit"] == "sing-box-entry", out[1]
+
+    # R3-A1 parity on parse_proxy_structured.vrl
+    struct_cases = [
+        (
+            "struct_dns_refreshed_a_ttl0",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 0 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                20,
+            ),
+            "dns_answer",
+        ),
+        (
+            "struct_dns_refreshed_aaaa_max_u32",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed AAAA v6.example.com. 4294967295 IN AAAA 2001:db8::1",
+                "sing-box-entry.service",
+                21,
+            ),
+            "dns_answer",
+        ),
+        (
+            "neg_struct_dns_ttl_u32_overflow",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed A api.example.com. 4294967296 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                22,
+            ),
+            "rejected",
+        ),
+        (
+            "neg_struct_dns_ttl_i64_overflow",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: exchanged A api.example.com. 9223372036854775808 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                23,
+            ),
+            "rejected",
+        ),
+        (
+            "neg_struct_dns_rr_mismatch",
+            rec(
+                "+0000 2026-12-29 12:30:14 INFO [305891536 2ms] dns: refreshed AAAA api.example.com. 60 IN A 192.0.2.10",
+                "sing-box-entry.service",
+                24,
+            ),
+            "rejected",
+        ),
+    ]
+    sout = _run_parse_proxy_structured_vrl(
+        [c[1] for c in struct_cases], proxy_source="journald:sing-box-proxy"
+    )
+    assert len(sout) == len(struct_cases)
+    for (name, _, exp_kind), got in zip(struct_cases, sout):
+        assert got["_proxy_kind"] == exp_kind, f"{name}: expected {exp_kind}, got {got}"
+    assert sout[0]["_dns_ttl"] == 60 and sout[0]["_proxy_unit"] == "sing-box-entry", sout[0]
+    assert sout[1]["_dns_ttl"] == 3600 and sout[1]["_proxy_unit"] == "sing-box-entry", sout[1]

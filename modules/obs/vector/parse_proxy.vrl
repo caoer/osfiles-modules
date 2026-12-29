@@ -120,6 +120,68 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
         "_metric_source": source_label,
       }
     }
+  } else if starts_with(clean_msg, "redis-pubsub: resolved ") {
+    # Startup stdout notice from sing-box-sor transport/v2rayredispubsub/redis.go:79
+    # (`fmt.Printf("redis-pubsub: resolved %s → %s\n", addr, resolved)`).
+    rp_m, rp_err = parse_regex(clean_msg, r'^redis-pubsub: resolved (?P<src>\S+) → (?P<dst>\S+)$')
+    rp_ok = false
+    if rp_err == null {
+      rp_src = string!(rp_m.src)
+      rp_dst = string!(rp_m.dst)
+      rp_src_ok = false
+      rp_expected_port = 6379
+      rp_sh, rp_sh_err = parse_regex(rp_src, r'^(?P<host>[^:\s/]+)(?::(?P<port>\d+))?$')
+      if rp_sh_err == null {
+        rp_port_ok = true
+        if is_string(rp_sh.port) && string!(rp_sh.port) != "" {
+          rp_sp, rp_sp_err = parse_int(rp_sh.port, base: 10)
+          rp_port_ok = rp_sp_err == null && rp_sp >= 1 && rp_sp <= 65535
+          if rp_port_ok {
+            rp_expected_port = rp_sp
+          }
+        }
+        if rp_port_ok {
+          rp_dh = downcase(replace(string!(rp_sh.host), r'\.$', ""))
+          if rp_dh != "invalid.invalid" && length(rp_dh) <= 253 && !match(rp_dh, r'[a-z0-9-]{64}') && !is_ipv4(rp_dh) && !is_ipv6(rp_dh) && (match(rp_dh, fqdn_re) || (match(rp_dh, single_label_re) && match(rp_dh, r'[a-z]'))) {
+            rp_src_ok = true
+          }
+        }
+      }
+      rp_dst_ok = false
+      if rp_src_ok {
+        if starts_with(rp_dst, "[") {
+          rp6, rp6_err = parse_regex(rp_dst, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+          if rp6_err == null {
+            rp_dp, rp_dp_err = parse_int(rp6.port, base: 10)
+            if rp_dp_err == null && is_ipv6(string!(rp6.ip)) && rp_dp >= 1 && rp_dp <= 65535 && rp_dp == rp_expected_port {
+              rp_dst_ok = true
+            }
+          }
+        } else {
+          rp4, rp4_err = parse_regex(rp_dst, r'^(?P<ip>[^:\s]+):(?P<port>\d+)$')
+          if rp4_err == null {
+            rp_dp, rp_dp_err = parse_int(rp4.port, base: 10)
+            if rp_dp_err == null && is_ipv4(string!(rp4.ip)) && rp_dp >= 1 && rp_dp <= 65535 && rp_dp == rp_expected_port {
+              rp_dst_ok = true
+            }
+          }
+        }
+      }
+      if rp_src_ok && rp_dst_ok {
+        rp_ok = true
+      }
+    }
+    if rp_ok {
+      . = {
+        "_proxy_kind": "expected_drop",
+        "_metric_source": source_label,
+      }
+    } else {
+      . = {
+        "_proxy_kind": "rejected",
+        "_metric_source": source_label,
+      }
+    }
   } else {
     # Strip optional sing-box timestamp + level prefix:
     # e.g. "-0500 2026-12-25 15:21:12 INFO ...", "2026-12-25 15:21:12 INFO ...",
@@ -174,8 +236,9 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
           "_metric_source": source_label,
         }
       } else if level == "WARN" {
-        # Drop known benign TUN `stack` deprecation and public-port ShadowTLS
-        # scanner HMAC/session-ID probe failures; reject unknown WARN formats.
+        # Drop known benign TUN `stack` deprecation, public-port ShadowTLS
+        # scanner HMAC/session-ID probe failures, and unkeyed sing-box-sor
+        # redis-pubsub session-limit notices; reject unknown WARN formats.
         warn_drop = false
         if !has_cid && match(rest, r'^`stack` option in TUN is deprecated in sing-box\b') {
           warn_drop = true
@@ -185,6 +248,18 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
           if length(st_parts) == 2 && strip_whitespace(st_tag) != "" && !match(st_tag, tag_bad_re) && !contains(st_tag, ": ") && match(st_tag, tag_balanced_brackets_re) &&
              match(strip_whitespace(string!(st_parts[1])), r'^client hello verify failed:') {
             warn_drop = true
+          }
+        } else if !has_cid && starts_with(rest, "inbound/shadowsocks[") {
+          rs_parts = split(slice!(rest, 20), "]: ", limit: 2)
+          rs_tag = if length(rs_parts) == 2 { string!(rs_parts[0]) } else { "" }
+          if length(rs_parts) == 2 && strip_whitespace(rs_tag) != "" && !match(rs_tag, tag_bad_re) && !contains(rs_tag, ": ") && match(rs_tag, tag_balanced_brackets_re) {
+            rs_m, rs_err = parse_regex(string!(rs_parts[1]), r'^redis-pubsub: rejecting connection, session limit reached: (?P<n>[0-9]{1,10})$')
+            if rs_err == null {
+              rs_n, rs_n_err = parse_int(rs_m.n, base: 10)
+              if rs_n_err == null && rs_n >= 1 && rs_n <= 4294967295 {
+                warn_drop = true
+              }
+            }
           }
         }
         if warn_drop {
@@ -200,8 +275,10 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
         }
       } else if level == "ERROR" {
         # Allow ERROR only for routine per-connection dial/close/handshake/probe/
-        # DNS-lookup/multiplex-stream errors, clean naive HTTP server listener
-        # shutdown, unkeyed cloudflared/shadowsocks/connection errors with
+        # DNS-lookup/multiplex-stream errors, conn-log cutover warnings, clean
+        # naive HTTP server listener shutdown, unkeyed cloudflared tunnel errors,
+        # unkeyed shadowsocks redis-pubsub reconnect/parse errors and
+        # endpoint-validated UDP packet errors, unkeyed connection errors with
         # validated endpoints, and sing-box shutdown close notices.
         err_drop = false
         if (has_cid && (starts_with(rest, "connection:") || starts_with(rest, "router:") || starts_with(rest, "dns:")) &&
@@ -217,35 +294,37 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
             ei_tag = if length(ei_parts) == 2 { string!(ei_parts[0]) } else { "" }
             if length(ei_parts) == 2 && strip_whitespace(ei_tag) != "" && !match(ei_tag, tag_bad_re) && !contains(ei_tag, ": ") && match(ei_tag, tag_balanced_brackets_re) {
               ei_proto = string!(ei_hdr.proto)
-              ei_body = strip_whitespace(string!(ei_parts[1]))
+              ei_raw_body = string!(ei_parts[1])
+              ei_body = strip_whitespace(ei_raw_body)
               if has_cid && match(ei_body, r'^(?:connection closed:|process (?:(?:multiplex |packet )?connection from\s+|multiplex stream:\s+\S))') {
                 err_drop = true
               } else if !has_cid && match(ei_body, r'^http server serve error:\s+.*use of closed network connection$') {
                 err_drop = true
               } else if !has_cid && ei_proto == "cloudflared" && match(ei_body, r'^(?:connection \d+ failed:|register connection:|origin request:)\s+\S') {
                 err_drop = true
+              } else if !has_cid && ei_proto == "shadowsocks" &&
+                        (match(ei_raw_body, r'^redis-pubsub subscription error, reconnecting: (?:no messages in (?:[0-9]+h)?(?:[0-9]+m)?(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))|subscription channel closed)$') ||
+                         match(ei_raw_body, r'^redis-pubsub publish ConnectAck: (?:EOF|context canceled|context deadline exceeded|i/o timeout|redis: connection pool timeout|(?:dial|read|write) tcp (?:[0-9a-fA-F.:]+|\[[0-9a-fA-F:]+\]:[0-9]{1,5})(?:->(?:[0-9a-fA-F.:]+|\[[0-9a-fA-F:]+\]:[0-9]{1,5}))?: (?:i/o timeout|EOF|connect: connection refused|read: connection reset by peer|write: broken pipe|connection reset by peer|broken pipe|use of closed network connection))$') ||
+                         match(ei_raw_body, r'^redis-pubsub parse: redis-pubsub: (?:message too short: [0-9]{1,10} bytes|Connect missing client_id length|Connect client_id too long: [0-9]{1,10} bytes \(max [0-9]{1,10}\)|Connect truncated: need [0-9]{1,10}, have [0-9]{1,10}|ConnectAck truncated|Data missing header|Data payload too large: [0-9]{1,10} bytes \(max [0-9]{1,10}\)|Data truncated: need [0-9]{1,10}, have [0-9]{1,10}|DataAck truncated|Close truncated|Ping truncated|Pong truncated|unknown message type: (?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2}))$')) {
+                err_drop = true
               } else if !has_cid && ei_proto == "shadowsocks" {
-                if match(ei_body, r'^redis-pubsub subscription error, reconnecting:\s+\S') {
-                  err_drop = true
-                } else {
-                  ss_m, ss_err = parse_regex(ei_body, r'^process packet from\s+(?P<addr>\S+):\s+\S')
-                  if ss_err == null {
-                    ss_addr = string!(ss_m.addr)
-                    if starts_with(ss_addr, "[") {
-                      ss6, ss6_err = parse_regex(ss_addr, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
-                      if ss6_err == null {
-                        ss_p = parse_int(ss6.port, base: 10) ?? 0
-                        if is_ipv6(string!(ss6.ip)) && ss_p >= 1 && ss_p <= 65535 {
-                          err_drop = true
-                        }
+                ss_m, ss_err = parse_regex(ei_body, r'^process packet from\s+(?P<addr>\S+):\s+\S')
+                if ss_err == null {
+                  ss_addr = string!(ss_m.addr)
+                  if starts_with(ss_addr, "[") {
+                    ss6, ss6_err = parse_regex(ss_addr, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                    if ss6_err == null {
+                      ss_p = parse_int(ss6.port, base: 10) ?? 0
+                      if is_ipv6(string!(ss6.ip)) && ss_p >= 1 && ss_p <= 65535 {
+                        err_drop = true
                       }
-                    } else {
-                      ss4, ss4_err = parse_regex(ss_addr, r'^(?P<ip>[^:\s]+):(?P<port>\d+)$')
-                      if ss4_err == null {
-                        ss_p = parse_int(ss4.port, base: 10) ?? 0
-                        if is_ipv4(string!(ss4.ip)) && ss_p >= 1 && ss_p <= 65535 {
-                          err_drop = true
-                        }
+                    }
+                  } else {
+                    ss4, ss4_err = parse_regex(ss_addr, r'^(?P<ip>[^:\s]+):(?P<port>\d+)$')
+                    if ss4_err == null {
+                      ss_p = parse_int(ss4.port, base: 10) ?? 0
+                      if is_ipv4(string!(ss4.ip)) && ss_p >= 1 && ss_p <= 65535 {
+                        err_drop = true
                       }
                     }
                   }
@@ -311,18 +390,19 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
         # TRACE / DEBUG / INFO — 1. DNS answers & non-A/AAAA records
         dns_a, dns_a_err = parse_regex(
           rest,
-          r'^dns:\s+(?:exchanged|cached)\s+(?P<rtype>A|AAAA)\s+(?P<fqdn>[^\s]+?)\.?\s+(?P<ttl>\d+)\s+IN\s+(?P<rtype2>A|AAAA)\s+(?P<ip>[^\s]+)$'
+          r'^dns:\s+(?:exchanged|cached|refreshed)\s+(?P<rtype>A|AAAA)\s+(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.?\s+(?P<ttl>[0-9]+)\s+IN\s+(?P<rtype2>A|AAAA)\s+(?P<ip>[^\x00-\x1f\x7f\s]+)$'
         )
         if dns_a_err == null {
           rtype = string!(dns_a.rtype)
           rtype2 = string!(dns_a.rtype2)
           fqdn = downcase(string!(dns_a.fqdn))
           ip_str = string!(dns_a.ip)
-          ttl_raw = parse_int(dns_a.ttl, base: 10) ?? 300
-          ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+          ttl_raw, ttl_err = parse_int(dns_a.ttl, base: 10)
+          valid_ttl = ttl_err == null && ttl_raw >= 0 && ttl_raw <= 4294967295
           valid_fqdn = fqdn != "invalid.invalid" && length(fqdn) <= 253 && !match(fqdn, r'[a-z0-9-]{64}') && !is_ipv4(fqdn) && !is_ipv6(fqdn) && match(fqdn, fqdn_re)
           valid_ip = (rtype == "A" && rtype2 == "A" && is_ipv4(ip_str)) || (rtype == "AAAA" && rtype2 == "AAAA" && is_ipv6(ip_str))
-          if valid_fqdn && valid_ip {
+          if valid_fqdn && valid_ip && valid_ttl {
+            ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
             . = {
               "_proxy_kind": "dns_answer",
               "_metric_source": source_label,
@@ -332,14 +412,96 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
               "_dns_ttl": ttl_clamped,
               "_dns_ts_us": rt_us,
             }
-          } else {
+          } else if valid_ip && valid_ttl &&
+                    (fqdn == "invalid.invalid" ||
+                     (length(fqdn) <= 253 && !contains(fqdn, "..") && !match(fqdn, r'[^.]{64}') &&
+                      match(fqdn, r'^[a-z0-9_*][a-z0-9._*-]*$'))) {
+            # Valid IP + TTL with non-cache-eligible DNS owner (single-label, numeric,
+            # RFC 2181 underscore like _dns.resolver.arpa., or wildcard): drop cleanly
+            # without populating proxy_dns_cache; URLs/control-bytes/bad IPs still reject.
             . = {
               "_proxy_kind": "expected_drop",
               "_metric_source": source_label,
             }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
           }
-        } else if match(rest, r'^dns:\s+(?:exchanged|cached)\s+(?:OPT|CNAME|DNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY)\b') ||
+        } else if match(rest, r'^dns:\s+(?:exchanged|cached|refreshed)\s+OPT\s+OPT\s+PSEUDOSECTION:\s+[^\x00-\x1f\x7f\s][^\x00-\x1f\x7f]*$') ||
                   match(rest, r'^dns:\s+lookup succeed for [a-zA-Z0-9._-]+:\s+[0-9a-fA-F.: ]+$') {
+          . = {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": source_label,
+          }
+        } else {
+          dns_nr, dns_nr_err = parse_regex(
+            rest,
+            r'^dns:\s+(?:exchanged|cached|refreshed)\s+(?P<t1>CNAME|DNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY|CAA)\s+(?P<owner>[^\x00-\x1f\x7f\s]+)\s+(?P<ttl>[0-9]+)\s+(?:IN|CH|HS)\s+(?P<t2>[A-Z0-9]+)\s+(?P<rdata>[^\x00-\x1f\x7f]+)$'
+          )
+          dns_nr_ok = false
+          if dns_nr_err == null {
+            nr_t1 = string!(dns_nr.t1)
+            nr_t2 = string!(dns_nr.t2)
+            nr_owner = string!(dns_nr.owner)
+            nr_ttl, nr_ttl_err = parse_int(dns_nr.ttl, base: 10)
+            nr_rdata = string!(dns_nr.rdata)
+            nr_owner_lc = downcase(nr_owner)
+            nr_owner_arpa = ends_with(nr_owner_lc, ".in-addr.arpa.") || ends_with(nr_owner_lc, ".ip6.arpa.")
+            nr_owner_ok = length(nr_owner) <= 254 && !contains(nr_owner, "..") && !match(nr_owner, r'[^.]{64}') &&
+                          (match(nr_owner, r'^(?:\.|[a-zA-Z0-9_*][a-zA-Z0-9._*-]*)$') ||
+                           (nr_owner_arpa && match(nr_owner, r'^[a-zA-Z0-9][a-zA-Z0-9._/-]*$')))
+            if nr_t1 == nr_t2 && nr_owner_ok && nr_ttl_err == null && nr_ttl >= 0 && nr_ttl <= 4294967295 {
+              if nr_t1 == "CNAME" || nr_t1 == "DNAME" || nr_t1 == "NS" || nr_t1 == "PTR" {
+                nr_rdata_lc = downcase(nr_rdata)
+                nr_rdata_arpa = ends_with(nr_rdata_lc, ".in-addr.arpa.") || ends_with(nr_rdata_lc, ".ip6.arpa.")
+                nr_target_ok = length(nr_rdata) <= 254 && !contains(nr_rdata, "..") &&
+                               ((!match(nr_rdata, r'[^.]{64}') && match(nr_rdata, r'^(?:\.|[a-zA-Z0-9_*][a-zA-Z0-9._*-]*)$')) ||
+                                (nr_rdata_arpa && !match(nr_rdata, r'[^.]{64}') && match(nr_rdata, r'^[a-zA-Z0-9][a-zA-Z0-9._/-]*$')) ||
+                                (nr_t1 == "PTR" && match(nr_rdata, r'^(?:[a-zA-Z0-9_.*-]|\\(?: |[0-9]{3}|[.]))+$')))
+                if nr_target_ok {
+                  dns_nr_ok = true
+                }
+              } else {
+                dns_nr_ok = true
+              }
+            }
+          }
+          if dns_nr_ok {
+            . = {
+              "_proxy_kind": "expected_drop",
+              "_metric_source": source_label,
+            }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
+          }
+        }
+      } else if level == "INFO" && !has_cid && starts_with(rest, "redis-pubsub client session ") {
+        # Unkeyed sing-box-sor transport/v2rayredispubsub/client.go:427 package-level
+        # `log.Info("redis-pubsub client session ", sessionID, " closing: ...")`.
+        rpc_m, rpc_err = parse_regex(
+          rest,
+          r'^redis-pubsub client session (?P<sid>[0-9]{1,10}) closing: deliver=(?P<c1>[0-9]+)/(?P<c2>[0-9]+)B read=(?P<c3>[0-9]+)/(?P<c4>[0-9]+)B sent=(?P<c5>[0-9]+)B acked=(?P<c6>[0-9]+)B$'
+        )
+        rpc_ok = false
+        if rpc_err == null {
+          rpc_id, rpc_id_err = parse_int(rpc_m.sid, base: 10)
+          _, e1 = parse_int(rpc_m.c1, base: 10)
+          _, e2 = parse_int(rpc_m.c2, base: 10)
+          _, e3 = parse_int(rpc_m.c3, base: 10)
+          _, e4 = parse_int(rpc_m.c4, base: 10)
+          _, e5 = parse_int(rpc_m.c5, base: 10)
+          _, e6 = parse_int(rpc_m.c6, base: 10)
+          if rpc_id_err == null && rpc_id >= 0 && rpc_id <= 4294967295 &&
+             e1 == null && e2 == null && e3 == null && e4 == null && e5 == null && e6 == null {
+            rpc_ok = true
+          }
+        }
+        if rpc_ok {
           . = {
             "_proxy_kind": "expected_drop",
             "_metric_source": source_label,
@@ -378,7 +540,8 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
         in_ok = length(in_parts) == 2
         in_proto = if in_ok { string!(in_hdr.proto) } else { "" }
         inbound_tag = if in_ok { string!(in_parts[0]) } else { "" }
-        in_body = if in_ok { strip_whitespace(string!(in_parts[1])) } else { "" }
+        in_raw_body = if in_ok { string!(in_parts[1]) } else { "" }
+        in_body = if in_ok { strip_whitespace(in_raw_body) } else { "" }
         in_tag_ok = in_ok && strip_whitespace(inbound_tag) != "" && !match(inbound_tag, tag_bad_re) && !contains(inbound_tag, ": ") && match(inbound_tag, tag_balanced_brackets_re)
 
         if !in_tag_ok {
@@ -391,12 +554,48 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
            match(in_body, r'^(?:\[[^\]]+\]\s+)?inbound connection to :0$') ||
            match(in_body, r'^connection closed:') ||
            (!has_cid && match(in_body, r'^(?:(?:tcp server |udp server )?started at\b|users updated in place$)')) ||
-           (!has_cid && in_proto == "shadowsocks" && match(in_body, r'^redis-pubsub server listening on topic:\s+[a-zA-Z0-9._-]+$')) ||
            (!has_cid && in_proto == "cloudflared" && match(in_body, r'^(?:starting Cloudflare Tunnel with \d+ HA connections|connecting to edge via \S+ \(connection \d+\)|connected to [a-zA-Z0-9._-]+ \(connection [0-9a-fA-F-]+\)|updated ingress configuration \(version \d+\)|inbound websocket connection to \S+)$')) ||
            (!has_cid && match(in_body, r'^(?:maintenance:\s+(?:reloaded ARI with newer one in storage:|updated and stored ACME renewal information:|started background certificate maintenance:|stopped background certificate maintenance:)|\.acme_client:\s+got renewal info:|updated and stored ACME renewal information:)(?:\s+|$)')) {
           . = {
             "_proxy_kind": "expected_drop",
             "_metric_source": source_label,
+          }
+        } else if level == "INFO" && !has_cid && in_proto == "shadowsocks" && starts_with(in_raw_body, "redis-pubsub ") {
+          # Unkeyed sing-box-sor transport/v2rayredispubsub/server.go INFO lifecycle lines.
+          rp_info_ok = match(in_raw_body, r'^redis-pubsub server listening on topic: [a-zA-Z0-9][a-zA-Z0-9._-]*$')
+          if !rp_info_ok {
+            rps_m, rps_err = parse_regex(
+              in_raw_body,
+              r'^redis-pubsub session (?P<sid>[0-9]{1,10}) (?:from (?P<cid>[a-zA-Z0-9][a-zA-Z0-9._-]*)|close requested|timed out|closing: deliver=(?P<c1>[0-9]+)/(?P<c2>[0-9]+)B read=(?P<c3>[0-9]+)/(?P<c4>[0-9]+)B sent=(?P<c5>[0-9]+)B acked=(?P<c6>[0-9]+)B)$'
+            )
+            if rps_err == null {
+              rps_id, rps_id_err = parse_int(rps_m.sid, base: 10)
+              rps_cid_ok = !is_string(rps_m.cid) || length(string!(rps_m.cid)) <= 255
+              rps_cnt_ok = true
+              if is_string(rps_m.c1) && string!(rps_m.c1) != "" {
+                _, e1 = parse_int(rps_m.c1, base: 10)
+                _, e2 = parse_int(rps_m.c2, base: 10)
+                _, e3 = parse_int(rps_m.c3, base: 10)
+                _, e4 = parse_int(rps_m.c4, base: 10)
+                _, e5 = parse_int(rps_m.c5, base: 10)
+                _, e6 = parse_int(rps_m.c6, base: 10)
+                rps_cnt_ok = e1 == null && e2 == null && e3 == null && e4 == null && e5 == null && e6 == null
+              }
+              if rps_id_err == null && rps_id >= 0 && rps_id <= 4294967295 && rps_cid_ok && rps_cnt_ok {
+                rp_info_ok = true
+              }
+            }
+          }
+          if rp_info_ok {
+            . = {
+              "_proxy_kind": "expected_drop",
+              "_metric_source": source_label,
+            }
+          } else {
+            . = {
+              "_proxy_kind": "rejected",
+              "_metric_source": source_label,
+            }
           }
         } else if has_cid && contains(in_body, "connection from ") {
           in_from, in_from_err = parse_regex(
@@ -602,7 +801,8 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
         out_kind = if out_ok { string!(out_hdr.kind) } else { "" }
         out_proto = if out_ok { string!(out_hdr.proto) } else { "" }
         outbound_tag = if out_ok { string!(out_parts[0]) } else { "" }
-        out_body = if out_ok { strip_whitespace(string!(out_parts[1])) } else { "" }
+        out_raw_body = if out_ok { string!(out_parts[1]) } else { "" }
+        out_body = if out_ok { strip_whitespace(out_raw_body) } else { "" }
         out_tag_ok = out_ok && strip_whitespace(outbound_tag) != "" && !match(outbound_tag, tag_bad_re) && !contains(outbound_tag, ": ") && match(outbound_tag, tag_balanced_brackets_re)
 
         if !out_tag_ok {
@@ -615,6 +815,23 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
           if out_kind == "endpoint" && out_proto == "tailscale" &&
              match(out_body, r'^(?:tsnet\b|tailscale\b|starting\b|started\b|waiting\b|connected\b|reconnecting\b|listening\b|using exit node\b|LocalBackend\b|Backend:\s|AuthLoop:\s|control(?:client)?:\s|magicsock:\s|derp(?:http)?[.:]|netcheck:\s|netmap:\s|wgengine:\s|health\([^)]*\):\s|LinkChange:\s|monitor:\s|portmapper:\s|dns:\s|router:\s|To authenticate,\s)') {
             unkeyed_ok = true
+          } else if level == "INFO" && out_kind == "outbound" && out_proto == "oix" && starts_with(out_raw_body, "catalog: ") {
+            oix_m, oix_err = parse_regex(
+              out_raw_body,
+              r'^catalog: (?P<nodes>[0-9]{1,10}) nodes in (?P<regions>[0-9]{1,10}) regions \((?P<added>[0-9]{1,10}) new, (?P<left>[0-9]{1,10}) left\)$'
+            )
+            if oix_err == null {
+              oix_n, oix_ne = parse_int(oix_m.nodes, base: 10)
+              oix_r, oix_re = parse_int(oix_m.regions, base: 10)
+              oix_a, oix_ae = parse_int(oix_m.added, base: 10)
+              oix_l, oix_le = parse_int(oix_m.left, base: 10)
+              if oix_ne == null && oix_n >= 0 && oix_n <= 4294967295 &&
+                 oix_re == null && oix_r >= 0 && oix_r <= 4294967295 &&
+                 oix_ae == null && oix_a >= 0 && oix_a <= 4294967295 &&
+                 oix_le == null && oix_l >= 0 && oix_l <= 4294967295 {
+                unkeyed_ok = true
+              }
+            }
           } else {
             ue_m, ue_err = parse_regex(
               out_body,

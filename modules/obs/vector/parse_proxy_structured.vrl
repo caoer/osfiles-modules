@@ -127,16 +127,19 @@ if rt_err != null || rt_us <= 0 {
     # Non-JSON line in structured mode: allow DNS answer lines for cache, reject unknown formats.
     dns_a, dns_a_err = parse_regex(
       raw_msg,
-      r'dns:\s+(?:exchanged|cached)\s+(?:A|AAAA)\s+(?P<fqdn>[^\s]+?)\.?\s+(?P<ttl>\d+)\s+IN\s+(?:A|AAAA)\s+(?P<ip>[^\s]+)$'
+      r'dns:\s+(?:exchanged|cached|refreshed)\s+(?P<rtype>A|AAAA)\s+(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.?\s+(?P<ttl>[0-9]+)\s+IN\s+(?P<rtype2>A|AAAA)\s+(?P<ip>[^\x00-\x1f\x7f\s]+)$'
     )
     if dns_a_err == null {
+      rtype = string!(dns_a.rtype)
+      rtype2 = string!(dns_a.rtype2)
       fqdn = downcase(string!(dns_a.fqdn))
       ip_str = string!(dns_a.ip)
-      ttl_raw = parse_int(dns_a.ttl) ?? 300
-      ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
-      valid_fqdn = !match(fqdn, r'\.\d+$') && match(fqdn, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
-      valid_ip = is_ipv4(ip_str) || is_ipv6(ip_str)
-      if valid_fqdn && valid_ip {
+      ttl_raw, ttl_err = parse_int(dns_a.ttl, base: 10)
+      valid_ttl = ttl_err == null && ttl_raw >= 0 && ttl_raw <= 4294967295
+      valid_fqdn = fqdn != "invalid.invalid" && length(fqdn) <= 253 && !match(fqdn, r'[a-z0-9-]{64}') && !is_ipv4(fqdn) && !is_ipv6(fqdn) && !match(fqdn, r'\.\d+$') && match(fqdn, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+      valid_ip = (rtype == "A" && rtype2 == "A" && is_ipv4(ip_str)) || (rtype == "AAAA" && rtype2 == "AAAA" && is_ipv6(ip_str))
+      if valid_fqdn && valid_ip && valid_ttl {
+        ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
         . = {
           "_proxy_kind": "dns_answer",
           "_metric_source": source_label,
@@ -147,13 +150,21 @@ if rt_err != null || rt_us <= 0 {
           "_dns_ts_us": rt_us,
           "_dns_ts_s": ts_secs,
         }
-      } else {
+      } else if valid_ip && valid_ttl &&
+                (fqdn == "invalid.invalid" ||
+                 (length(fqdn) <= 253 && !contains(fqdn, "..") && !match(fqdn, r'[^.]{64}') &&
+                  match(fqdn, r'^[a-z0-9_*][a-z0-9._*-]*$'))) {
         . = {
           "_proxy_kind": "expected_drop",
           "_metric_source": source_label,
         }
+      } else {
+        . = {
+          "_proxy_kind": "rejected",
+          "_metric_source": source_label,
+        }
       }
-    } else if match(raw_msg, r'dns:\s+(?:exchanged|cached)\s+(?:OPT|CNAME|DNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY)\b') ||
+    } else if match(raw_msg, r'dns:\s+(?:exchanged|cached|refreshed)\s+(?:OPT|CNAME|DNAME|HTTPS|SVCB|TXT|PTR|SRV|MX|SOA|NS|NSEC|NSEC3|RRSIG|DS|DNSKEY|CAA)\b') ||
               match(raw_msg, r'inbound DNS packet from\s+') ||
               match(raw_msg, r'sing-box started\b') {
       . = {
