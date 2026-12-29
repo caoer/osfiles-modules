@@ -14,20 +14,29 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
     "_metric_source": "internal:hb",
   }
 } else {
-  ts_re = r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$'
+  ts_re = r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z$'
+  uuid_re = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  valid_classes = ["desk", "member-box", "cos", "hypervisor", "exit", "relay", "gateway", "cfip", "door", "mac", "store"]
 
+  schema_ok = exists(doc.schema_v) && is_integer(doc.schema_v) && int!(doc.schema_v) == 1
   time_v, time_err = string(doc._time)
+  time_ok = false
+  if time_err == null && match(time_v, ts_re) {
+    _parsed_ts, pts_err = parse_timestamp(time_v, format: "%+")
+    time_ok = pts_err == null
+  }
   eid_v, eid_err = string(doc.event_id)
   host_v, host_err = string(doc.host)
   class_v, class_err = string(doc.class)
   boot_v, boot_err = string(doc.boot_id)
   interval_v, interval_err = int(doc.interval_s)
 
-  env_ok = time_err == null && match(time_v, ts_re) &&
+  env_ok = schema_ok &&
+           time_ok &&
            eid_err == null && eid_v != "" &&
            host_err == null && host_v != "" &&
-           class_err == null && class_v != "" &&
-           boot_err == null && boot_v != "" &&
+           class_err == null && includes(valid_classes, class_v) &&
+           boot_err == null && match(boot_v, uuid_re) &&
            interval_err == null && interval_v > 0
 
   if !env_ok {
@@ -50,7 +59,8 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
 
     offset_is_num = is_integer(doc.clock_offset_ms) || is_float(doc.clock_offset_ms)
     offset_v, offset_err = to_float(doc.clock_offset_ms)
-    if !offset_is_num || offset_err != null {
+    offset_ok = offset_is_num && offset_err == null
+    if !offset_ok {
       offset_v = 0.0
       unparsed = push(unparsed, "clock_offset_ms")
     }
@@ -59,6 +69,8 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
     if synced_err != null {
       synced_v = false
       unparsed = push(unparsed, "clock_synced")
+    } else if !offset_ok {
+      synced_v = false
     }
 
     has_cu = exists(doc.counters_unread)
@@ -90,7 +102,12 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
     ao_val = ""
     if exists(doc.audit_oldest) {
       ao_v, ao_err = string(doc.audit_oldest)
+      ao_ts_ok = false
       if ao_err == null && match(ao_v, ts_re) {
+        _ao_ts, ao_ts_err = parse_timestamp(ao_v, format: "%+")
+        ao_ts_ok = ao_ts_err == null
+      }
+      if ao_ts_ok {
         ao_emit = true
         ao_val = ao_v
       } else {
@@ -116,7 +133,12 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
               j_oldest = null
               if !is_null(item.oldest) {
                 ov, oe = string(item.oldest)
+                o_ok = false
                 if oe == null && match(ov, ts_re) {
+                  _ots, ots_err = parse_timestamp(ov, format: "%+")
+                  o_ok = ots_err == null
+                }
+                if o_ok {
                   j_oldest = ov
                 } else {
                   j_bad = true
@@ -126,7 +148,12 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
               j_cursor = null
               if !is_null(item.cursor) {
                 cv, ce = string(item.cursor)
+                c_ok = false
                 if ce == null && match(cv, ts_re) {
+                  _cts, cts_err = parse_timestamp(cv, format: "%+")
+                  c_ok = cts_err == null
+                }
+                if c_ok {
                   j_cursor = cv
                 } else {
                   j_bad = true
@@ -136,7 +163,12 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "hb" {
               j_start = null
               if !is_null(item.start) {
                 sv, se = string(item.start)
+                s_ok = false
                 if se == null && match(sv, ts_re) {
+                  _sts, sts_err = parse_timestamp(sv, format: "%+")
+                  s_ok = sts_err == null
+                }
+                if s_ok {
                   j_start = sv
                 } else {
                   j_bad = true

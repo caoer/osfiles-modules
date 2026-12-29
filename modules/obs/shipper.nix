@@ -66,6 +66,13 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRenamedOptionModule
+      [ "osf" "obs" "shipper" "connLogIdent" ]
+      [ "osf" "obs" "shipper" "proxyConnLogIdentifier" ]
+    )
+  ];
+
   options.osf.obs.shipper = {
     enable = lib.mkEnableOption "fleet observability Vector log shipper";
 
@@ -328,6 +335,12 @@ in
       type = lib.types.ints.positive;
       default = 30;
       description = "Graceful shutdown limit passed to Vector.";
+    };
+
+    retentionPeriodSec = lib.mkOption {
+      type = lib.types.ints.between 86400 3216758399;
+      default = 47520000;
+      description = "VictoriaLogs retention period in seconds (default 550d) used by outbound_guard _time window validation.";
     };
 
     canary = {

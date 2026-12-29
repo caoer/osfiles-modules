@@ -38,11 +38,16 @@ let
   hasAudit = effectiveAuditPaths != [ ];
   hostFromHostname = cfg.hostFromHostname or false;
   storeUrlFromEnv = cfg.storeUrlFromEnv or false;
-  allProxyUnits = lib.unique (
-    lib.optional (cfg.proxyUnit != null) cfg.proxyUnit ++ (cfg.extraProxyUnits or [ ])
-  );
+  retentionPeriodSec = cfg.retentionPeriodSec or 47520000;
+  normUnit = u: if lib.hasSuffix ".service" u then u else "${u}.service";
+  rawProxyUnits =
+    lib.optional (cfg.proxyUnit != null) (normUnit cfg.proxyUnit)
+    ++ map normUnit (cfg.extraProxyUnits or [ ]);
+  allProxyUnits = lib.unique rawProxyUnits;
   hasProxy = cfg.enableProxy && allProxyUnits != [ ];
-  multiProxy = hasProxy && builtins.length allProxyUnits > 1;
+  effectiveProxyUnits = lib.optionals hasProxy allProxyUnits;
+  uniqueProxyUnits = !hasProxy || builtins.length rawProxyUnits == builtins.length allProxyUnits;
+  multiProxy = hasProxy && builtins.length effectiveProxyUnits > 1;
   hasProxyNs = hasProxy && cfg.proxyJournalNamespace != null;
   canaryEnabled = hasProxy && cfg.canary.enable;
   hasDefaultJournal =
@@ -53,11 +58,11 @@ let
     || canaryEnabled
     || (hasProxy && !hasProxyNs);
 
-  connLogIdent = cfg.proxyConnLogIdentifier or "sing-box-conn";
+  connLogIdent = cfg.proxyConnLogIdentifier or cfg.connLogIdent or "sing-box-conn";
   validConnLogIdent = builtins.match "[a-zA-Z0-9._-]+" connLogIdent != null;
   hasStructuredProxy = hasProxy && cfg.proxyStructured;
   proxySourceLabels = lib.unique (
-    map (u: "journald:${lib.removeSuffix ".service" u}") allProxyUnits
+    map (u: "journald:${lib.removeSuffix ".service" u}") effectiveProxyUnits
   );
   reservedProxySources = [
     "journald:auth"
@@ -73,6 +78,10 @@ let
       message = "osf.obs.shipper.proxyConnLogIdentifier must match [a-zA-Z0-9._-]+ (got: '${connLogIdent}').";
     }
     {
+      assertion = uniqueProxyUnits;
+      message = "osf.obs.shipper proxyUnit/extraProxyUnits contains duplicate normalized unit(s) (${lib.concatStringsSep ", " rawProxyUnits}); declare each unit once.";
+    }
+    {
       assertion = collidingProxySources == [ ];
       message = "osf.obs.shipper proxy unit source label(s) collide with reserved non-proxy sources (${lib.concatStringsSep ", " collidingProxySources}).";
     }
@@ -80,17 +89,24 @@ let
       assertion = (cfg.proxyMessageRegex or null) == null || !(lib.hasInfix "'" cfg.proxyMessageRegex);
       message = "osf.obs.shipper.proxyMessageRegex must not contain single quotes (embedded in VRL r'...' literal).";
     }
+    {
+      assertion =
+        builtins.isInt retentionPeriodSec
+        && retentionPeriodSec >= 86400
+        && retentionPeriodSec <= 3216758399;
+      message = "osf.obs.shipper.retentionPeriodSec must be an integer in [86400, 3216758399] (got: ${toString retentionPeriodSec}).";
+    }
   ];
 
-  proxyUnitStr = if hasProxy then builtins.head allProxyUnits else "";
+  proxyUnitStr = if hasProxy then builtins.head effectiveProxyUnits else "";
   rawProxyUnitExpr = lib.concatMapStringsSep " || " (
     u: "._SYSTEMD_UNIT == ${builtins.toJSON u}"
-  ) allProxyUnits;
-  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[\d+\s+[^\]]+\]\s+)?(?:conn-log:|dns:\s)|\[\d+\s+[^\]]+\]\s+(?:inbound/|outbound/|endpoint/|connection:\s|router:\s+found\s+process\s+path:))'';
+  ) effectiveProxyUnits;
+  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[\d+\s+[^\]]+\]\s+)?(?:conn-log:|dns:\s|router:\s+found\s+process\s+path:)|\[\d+\s+[^\]]+\]\s+(?:inbound/|outbound/|endpoint/|connection:\s))'';
   proxyUnitExpr =
     if cfg.proxyStructured then
       if (cfg.proxyMessageRegex or null) != null then
-        ''(${rawProxyUnitExpr}) && ((.SYSLOG_IDENTIFIER == ${builtins.toJSON connLogIdent}) || starts_with(strip_whitespace(string(.message) ?? ""), "{") || match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${structuredTextSignalRe}') || match(strip_whitespace(strip_ansi_escape_codes(string(.message) ?? "")), r'${cfg.proxyMessageRegex}'))''
+        ''(${rawProxyUnitExpr}) && ((.SYSLOG_IDENTIFIER == ${builtins.toJSON connLogIdent}) || { raw_m = strip_whitespace(string(.message) ?? ""); if starts_with(raw_m, "{") { true } else { norm_m = if match(raw_m, r'\x1b') { strip_whitespace(strip_ansi_escape_codes(raw_m)) } else { raw_m }; match(norm_m, r'${structuredTextSignalRe}') || match(norm_m, r'${cfg.proxyMessageRegex}') } })''
       else
         rawProxyUnitExpr
     else if (cfg.proxyMessageRegex or null) != null then
@@ -263,6 +279,14 @@ let
   connFinalizeInputs = if cfg.proxyStructured then [ "proxy_dns_cache" ] else [ "proxy_reduce" ];
 
   transforms = {
+    # Keep only the internal metric families obs-hb-emit reads so
+    # flush_period_secs = 0 does not accumulate thousands of unused series.
+    prom_internal_filter = {
+      type = "filter";
+      inputs = [ "internal_metrics" ];
+      condition = ''includes(["buffer_byte_size", "buffer_size_bytes", "buffer_max_byte_size", "buffer_max_size_bytes", "buffer_size_events", "buffer_events", "component_sent_events_total", "component_received_events_total", "component_discarded_events_total", "component_errors_total", "buffer_discarded_events_total", "buffer_corrupted_events_total"], .name)'';
+    };
+
     hb_parse = {
       type = "remap";
       inputs = [ "hb_exec" ];
@@ -677,7 +701,7 @@ let
   };
 
   promInputs = [
-    "internal_metrics"
+    "prom_internal_filter"
     "m_input_rejected"
   ]
   ++ lib.optional (parsedMetricInputs != [ ]) "m_input_parsed"
@@ -771,6 +795,7 @@ let
         OBS_PROXY_SOURCE=${lib.escapeShellArg proxySourceLabel} \
         OBS_PROXY_MULTI=${if multiProxy then "1" else "0"} \
         OBS_CONN_LOG_IDENT=${lib.escapeShellArg connLogIdent} \
+        OBS_RETENTION_PERIOD_SEC=${toString retentionPeriodSec} \
         OBS_STORE_TOKEN="validate-dummy-token" \
         OBS_STORE_URL=${lib.escapeShellArg cfg.storeUrl} \
         VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION="true" \
@@ -791,6 +816,7 @@ let
     export OBS_PROXY_SOURCE=${lib.escapeShellArg proxySourceLabel}
     export OBS_PROXY_MULTI=${if multiProxy then "1" else "0"}
     export OBS_CONN_LOG_IDENT=${lib.escapeShellArg connLogIdent}
+    export OBS_RETENTION_PERIOD_SEC=${toString retentionPeriodSec}
     export OBS_SUDO_EXE=${lib.escapeShellArg "${sudoPkg}/bin/sudo"}
     export OBS_JOURNAL_STARTS="$(OBS_DATA_DIR=${lib.escapeShellArg cfg.dataDir} OBS_JOURNAL_PROBES=${lib.escapeShellArg journalProbesJson} ${obsHbEmit}/bin/obs-hb-emit --read-starts)"
     export VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION="true"

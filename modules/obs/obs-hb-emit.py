@@ -67,6 +67,7 @@ BENIGN_INTENTIONAL_DROP_COMPONENTS = frozenset(
         "suppressed_keep",
         "canary_route",
         "outbound_guard",
+        "prom_internal_filter",
     }
 )
 
@@ -97,6 +98,17 @@ READ_METRIC_FAMILIES = frozenset(
         "vector_buffer_corrupted_events_total",
     }
 )
+
+# Metric families that require specific non-empty label dimensions so a missing
+# label never silently drops counter attribution.
+REQUIRED_METRIC_LABELS: dict[str, tuple[str, ...]] = {
+    "obs_input_parsed_total": ("source",),
+    "obs_input_dropped_expected_total": ("source",),
+    "obs_input_rejected_total": ("source",),
+    "obs_structured_text_opens_total": ("source",),
+    "obs_structured_text_dial_errors_total": ("source",),
+    "obs_structured_native_opens_total": ("source",),
+}
 
 
 def _compact_diag(text: str, max_len: int = 120) -> str:
@@ -155,10 +167,27 @@ def read_checkpoint_cursor_utc(ckpt_path: Path) -> tuple[str | None, str | None]
     return us_to_utc_z(cursor_us), None
 
 
+def _validate_read_samples(
+    samples: list[tuple[str, dict[str, str], float]],
+) -> str:
+    """Validate consumed metric samples (non-finite, negative, required labels)."""
+    for name, labels, val in samples:
+        if name not in READ_METRIC_FAMILIES:
+            continue
+        if not math.isfinite(val):
+            return f"prom_non_finite:{name}"
+        if val < 0:
+            return f"prom_negative_value:{name}"
+        for req_k in REQUIRED_METRIC_LABELS.get(name, ()):
+            if not labels.get(req_k):
+                return f"prom_missing_label:{name}:{req_k}"
+    return ""
+
+
 def parse_prometheus_checked(
     text: str,
 ) -> tuple[list[tuple[str, dict[str, str], float]], str]:
-    """Parse Prometheus exposition text, flagging malformed/non-finite samples on read families."""
+    """Parse Prometheus exposition text, rejecting malformed/non-finite/negative/dup-label/missing-label samples on read families."""
     samples: list[tuple[str, dict[str, str], float]] = []
     for raw in text.splitlines():
         line = raw.strip()
@@ -182,25 +211,54 @@ def parse_prometheus_checked(
             if name in READ_METRIC_FAMILIES:
                 return [], f"prom_non_finite:{name}"
             continue
+        if val < 0:
+            if name in READ_METRIC_FAMILIES:
+                return [], f"prom_negative_value:{name}"
+            continue
         labels: dict[str, str] = {}
+        label_err = False
         if label_str:
             pos = 0
             n_len = len(label_str)
+            expect_comma = False
             while pos < n_len:
-                while pos < n_len and label_str[pos] in " \t,":
+                while pos < n_len and label_str[pos] in " \t":
                     pos += 1
                 if pos >= n_len:
                     break
+                if expect_comma:
+                    if label_str[pos] != ",":
+                        if name in READ_METRIC_FAMILIES:
+                            return [], f"prom_bad_labels:{name}"
+                        label_err = True
+                        break
+                    pos += 1
+                    while pos < n_len and label_str[pos] in " \t":
+                        pos += 1
+                    if pos >= n_len:
+                        break
                 lm = LABEL_RE.match(label_str, pos)
                 if not lm:
                     if name in READ_METRIC_FAMILIES:
                         return [], f"prom_bad_labels:{name}"
-                    labels = {}
+                    label_err = True
                     break
                 k = lm.group(1)
+                if k in labels:
+                    if name in READ_METRIC_FAMILIES:
+                        return [], f"prom_dup_label:{name}:{k}"
+                    label_err = True
+                    break
                 v = lm.group(2).replace('\\"', '"').replace("\\\\", "\\")
                 labels[k] = v
                 pos = lm.end()
+                expect_comma = True
+        if label_err:
+            continue
+        if name in READ_METRIC_FAMILIES:
+            for req_k in REQUIRED_METRIC_LABELS.get(name, ()):
+                if not labels.get(req_k):
+                    return [], f"prom_missing_label:{name}:{req_k}"
         samples.append((name, labels, val))
     return samples, ""
 
@@ -679,6 +737,11 @@ def build_hb_event(
 
     effective_metrics_ok = metrics_ok
     effective_scrape_error = scrape_error
+    if effective_metrics_ok:
+        sample_err = _validate_read_samples(samples)
+        if sample_err:
+            effective_metrics_ok = False
+            effective_scrape_error = effective_scrape_error or sample_err
     if effective_metrics_ok and not _has_store_metrics(samples):
         effective_metrics_ok = False
         effective_scrape_error = effective_scrape_error or "missing_store_metrics"

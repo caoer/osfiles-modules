@@ -195,6 +195,11 @@ function process(event, emit)
 
   local cid = log.conn_id
   local has_cid = type(cid) == "string" and cid ~= ""
+  local inv = log._inv_id
+  local key = cid
+  if has_cid and type(inv) == "string" and inv ~= "" then
+    key = inv .. "|" .. cid
+  end
   local ts_s = tonumber(log._ts_s) or os.time()
 
   if first_ts_s == nil then
@@ -226,7 +231,7 @@ function process(event, emit)
       emit(event)
       return
     end
-    local settled = b.settled.map[cid]
+    local settled = b.settled.map[key]
     if settled then
       if math.abs(ts_s - settled.ts_s) <= SETTLED_TTL_S then
         prune_settled(b, ts_s)
@@ -234,12 +239,12 @@ function process(event, emit)
       end
       lru_remove(b.settled, settled)
     end
-    local early = b.early_conns.map[cid]
+    local early = b.early_conns.map[key]
     if early then
       local early_ts = early.ts_s
       lru_remove(b.early_conns, early)
       if math.abs(ts_s - early_ts) <= EARLY_CONN_TTL_S then
-        lru_upsert(b.settled, cid, ts_s)
+        lru_upsert(b.settled, key, ts_s)
         prune_early(b, ts_s)
         prune_settled(b, ts_s)
         emit_copy(event, "text_open", emit)
@@ -248,9 +253,9 @@ function process(event, emit)
         return
       end
     end
-    local existing = b.entries.map[cid]
+    local existing = b.entries.map[key]
     local is_dup = existing ~= nil and (ts_s - existing.ts_s) <= TTL_S
-    lru_upsert(b.entries, cid, ts_s)
+    lru_upsert(b.entries, key, ts_s)
     prune_entries(b, ts_s)
     prune_early(b, ts_s)
     prune_settled(b, ts_s)
@@ -264,14 +269,17 @@ function process(event, emit)
   if kind == "structured_conn" then
     local b = get_bucket(src, false)
     if b and has_cid then
-      local existing = b.entries.map[cid]
+      local existing = b.entries.map[key]
       if existing then
+        local open_ts = existing.ts_s
         lru_remove(b.entries, existing)
-        lru_upsert(b.settled, cid, ts_s)
-        prune_settled(b, ts_s)
-        log._corr_emit = "native_open"
-        emit(event)
-        return
+        if (ts_s - open_ts) <= TTL_S then
+          lru_upsert(b.settled, key, ts_s)
+          prune_settled(b, ts_s)
+          log._corr_emit = "native_open"
+          emit(event)
+          return
+        end
       end
     end
 
@@ -319,7 +327,7 @@ function process(event, emit)
         b = get_bucket(src, true)
       end
       if b then
-        lru_upsert(b.early_conns, cid, ts_s)
+        lru_upsert(b.early_conns, key, ts_s)
         prune_early(b, ts_s)
       end
     end
@@ -334,14 +342,14 @@ function process(event, emit)
     if not b then
       return
     end
-    local existing = b.entries.map[cid]
+    local existing = b.entries.map[key]
     if not existing then
       return
     end
     local open_ts = existing.ts_s
     lru_remove(b.entries, existing)
     if (ts_s - open_ts) <= TTL_S then
-      lru_upsert(b.settled, cid, ts_s)
+      lru_upsert(b.settled, key, ts_s)
       prune_settled(b, ts_s)
       log._corr_emit = "text_dial_error"
       emit(event)

@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -1885,19 +1886,44 @@ def test_mk_shipper_config_nix_eval_u17_and_assertions(tmp_path: Path) -> None:
   reducedBuilt = mkConfig "cos-stex-proxy" {{
     class = "cos";
     enableProxy = true;
-    proxyUnit = "sing-box-entry.service";
+    proxyUnit = "sing-box-entry";
     proxyStructured = false;
-    proxyConnLogIdentifier = "sing-box-conn";
+    connLogIdent = "sing-box-conn";
+    canary.enable = false;
+  }};
+  disabledCollisionOk = mkConfig "hv-no-proxy" {{
+    class = "hypervisor";
+    enableProxy = false;
+    proxyUnit = "auth.service";
+    canary.enable = false;
+  }};
+  vec58Built = mkConfig "vec58-host" {{
+    class = "cos";
+    package = pkgs.vector // {{ version = "0.58.0"; }};
+    enableProxy = true;
+    proxyUnit = "sing-box-entry.service";
     canary.enable = false;
   }};
 in {{
   structured = structBuilt.vectorSettings;
   reduced = reducedBuilt.vectorSettings;
+  disabledOk = disabledCollisionOk.vectorSettings;
+  vec58PromFlush = vec58Built.vectorSettings.sinks.prom.flush_period_secs;
 }}
 """
     data = _nix_eval_json(expr)
     st = data["structured"]
     rd = data["reduced"]
+
+    # Backwards-compat connLogIdent alias, normUnit (.service suffix), disabled-proxy collision gate, prom_internal_filter, flush_period_secs
+    assert '._SYSTEMD_UNIT == "sing-box-entry.service"' in rd["transforms"]["system_route"]["route"]["proxy"]
+    assert '.SYSLOG_IDENTIFIER != "sing-box-conn"' in rd["transforms"]["system_route"]["route"]["proxy"]
+    assert "prom_internal_filter" in st["transforms"]
+    assert "prom_internal_filter" in st["sinks"]["prom"]["inputs"]
+    assert "internal_metrics" not in st["sinks"]["prom"]["inputs"]
+    assert st["sinks"]["prom"]["flush_period_secs"] == 86400  # flake.lock nixpkgs ships Vector 0.57.0
+    assert data["vec58PromFlush"] == 0
+    assert data["disabledOk"]["sources"]["hb_exec"]["environment"]["OBS_PROXY_SOURCES"] == ""
 
     # Structured mode wires full U17 transforms, prom inputs, and hbEnv
     for tname in (
@@ -2023,7 +2049,11 @@ in built.vectorSettings
     in_file = tmp_path / "in.ndjson"
     store_file = tmp_path / "store.ndjson"
 
-    # Keep every transform from mk-shipper-config.nix verbatim; only swap external I/O boundaries.
+    # Keep every transform from mk-shipper-config.nix verbatim (including hb_parse -> hb_route ->
+    # mask_out -> outbound_guard -> ship_seq -> post_seq_arrays -> store); swap only external I/O.
+    hb_env_rendered = dict(cfg["sources"]["hb_exec"]["environment"])
+    hb_in_file = tmp_path / "hb_in.ndjson"
+    hb_in_file.write_text("", encoding="utf-8")
     cfg["data_dir"] = str(data_dir)
     cfg["sources"]["internal_metrics"]["scrape_interval_secs"] = 1
     cfg["sources"].pop("journald_system", None)
@@ -2033,20 +2063,18 @@ in built.vectorSettings
         "include": [str(in_file)],
         "read_from": "beginning",
     }
+    cfg["sources"]["hb_in_file"] = {
+        "type": "file",
+        "include": [str(hb_in_file)],
+        "read_from": "beginning",
+    }
     cfg["transforms"]["parse_in"] = {
         "type": "remap",
         "inputs": ["in_file"],
         "source": ". = parse_json!(.message)",
     }
     cfg["transforms"]["system_route"]["inputs"] = ["parse_in"]
-    cfg["transforms"].pop("hb_parse", None)
-    cfg["transforms"].pop("hb_route", None)
-    cfg["transforms"]["mask_out"]["inputs"] = [
-        i for i in cfg["transforms"]["mask_out"]["inputs"] if i != "hb_route.emit"
-    ]
-    cfg["transforms"]["m_input_rejected"]["inputs"] = [
-        i for i in cfg["transforms"]["m_input_rejected"]["inputs"] if i != "hb_route.rejected"
-    ]
+    cfg["transforms"]["hb_parse"]["inputs"] = ["hb_in_file"]
     cfg["sinks"]["store"] = {
         "type": "file",
         "inputs": ["post_seq_arrays"],
@@ -2056,7 +2084,7 @@ in built.vectorSettings
 
     boot_id = "66666666-7777-4888-8999-aaaaaaaaaaaa"
     boot_hex = boot_id.replace("-", "")
-    base_us = 1798580000000000
+    base_us = int(time.time() * 1_000_000) - 60_000_000
     events = [
         # 1. Interleaved cfip supervisor lines -> dropped cleanly before proxy_parse (0 rejects!)
         {
@@ -2122,7 +2150,7 @@ in built.vectorSettings
             "_TRANSPORT": "stdout",
             "message": "ERROR [102 5ms] connection: open connection to 198.51.100.11:443 using outbound/direct[out-a]: dial tcp timeout",
         },
-        # 5. Unit A: bare ERROR conn-log warnings (dropped_delta=500 + write failed delta=2 -> total 502 drops, 1 error)
+        # 5. Unit A: bare ERROR conn-log warnings (dropped_delta=500 + write failed delta=2 + open failed delta=0 -> 502 drops, 2 errors)
         {
             "_BOOT_ID": boot_hex,
             "__REALTIME_TIMESTAMP": str(base_us + 6000),
@@ -2139,7 +2167,15 @@ in built.vectorSettings
             "_TRANSPORT": "stdout",
             "message": "\x1b[31mERROR\x1b[0m conn-log: conn_log write failed: disk full (dropped_delta=2, dropped=502, write_errors=1)",
         },
-        # 6. Unit A: misconfigured stdout conn_log_v JSON under SYSLOG_IDENTIFIER="cfip" -> must pass proxyUnitExpr and reject!
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 7500),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "ERROR conn-log: conn_log open failed: enoent (dropped_delta=0, dropped=502, write_errors=2)",
+        },
+        # 6. Unit A: misconfigured stdout conn_log_v JSON + bare unkeyed router: found process path -> both pass proxyUnitExpr and reject!
         {
             "_BOOT_ID": boot_hex,
             "__REALTIME_TIMESTAMP": str(base_us + 8000),
@@ -2156,6 +2192,14 @@ in built.vectorSettings
                     "dst_port": 443,
                 }
             ),
+        },
+        {
+            "_BOOT_ID": boot_hex,
+            "__REALTIME_TIMESTAMP": str(base_us + 8500),
+            "_SYSTEMD_UNIT": "cfip.service",
+            "SYSLOG_IDENTIFIER": "cfip",
+            "_TRANSPORT": "stdout",
+            "message": "INFO router: found process path: /usr/bin/curl",
         },
         # 7. Unit B (sing-box-entry.service): SAME conn_id=101 text_open with NO native structured_conn ->
         #    proves per-source isolation in dial_err_corr.lua AND surfaces structured_fallback_sources!
@@ -2180,82 +2224,83 @@ in built.vectorSettings
         "OBS_PROXY_SOURCE": "journald:cfip",
         "OBS_PROXY_MULTI": "1",
         "OBS_CONN_LOG_IDENT": "sing-box-conn",
+        "OBS_RETENTION_PERIOD_SEC": "47520000",
         "VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION": "true",
     }
 
     hb_mod = _load_hb_emit()
     metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
+    hb_cli_env = {
+        **os.environ,
+        **hb_env_rendered,
+        "OBS_BOOT_ID": boot_id,
+        "OBS_DATA_DIR": str(data_dir),
+        "OBS_JOURNAL_PROBES": "[]",
+        "OBS_METRICS_URL": metrics_url,
+    }
     proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)], env=env)
-    samples: list[tuple[str, dict[str, str], float]] = []
-    hb_event: dict[str, Any] | None = None
+    shipped_hb: dict[str, Any] | None = None
     try:
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + 35.0
+        hb_fed = False
         while time.monotonic() < deadline:
-            if store_file.exists() and store_file.read_text(encoding="utf-8").strip():
+            if not hb_fed and store_file.exists() and store_file.read_text(encoding="utf-8").strip():
                 scraped, ok, _err = hb_mod.scrape_metrics(metrics_url, timeout=2.0)
                 if ok and hb_mod._has_store_metrics(scraped):
-                    cand = hb_mod.build_hb_event(
-                        host="cos-gz-proxy",
-                        host_class="cos",
-                        boot_id=boot_id,
-                        interval_s=60,
-                        configured_sources=["journald:cfip", "journald:sing-box-entry", "journald:auth"],
-                        samples=scraped,
-                        configured_buffer_max_bytes=268435488,
-                        clock_offset_ms=0.0,
-                        clock_synced=True,
-                        canary_expected=False,
-                        include_connlog_dropped=True,
-                        structured_sources=["journald:cfip", "journald:sing-box-entry"],
+                    cp_hb = subprocess.run(
+                        [sys.executable, str(HERE / "obs-hb-emit.py")],
+                        env=hb_cli_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
                     )
+                    assert cp_hb.returncode == 0, cp_hb.stderr
+                    cand = json.loads(cp_hb.stdout.strip())
                     by_src = {r["source"]: r for r in cand.get("inputs", [])}
                     if (
                         cand.get("connlog_dropped") == 502
-                        and cand.get("connlog_errors") == 1
+                        and cand.get("connlog_errors") == 2
                         and by_src.get("journald:cfip", {}).get("structured_text_opens") == 2
                         and by_src.get("journald:cfip", {}).get("structured_native_opens") == 1
                         and by_src.get("journald:cfip", {}).get("structured_text_dial_errors") == 1
                         and by_src.get("journald:sing-box-entry", {}).get("structured_text_opens") == 1
-                        and by_src.get("journald:cfip", {}).get("lines_rejected") == 1
+                        and by_src.get("journald:cfip", {}).get("lines_rejected") == 2
                     ):
-                        samples = scraped
-                        hb_event = cand
-                        break
+                        # Feed real obs-hb-emit.py stdout into Vector's hb_parse -> hb_route -> mask_out -> outbound_guard -> ship_seq -> post_seq_arrays -> store
+                        with hb_in_file.open("a", encoding="utf-8") as f:
+                            f.write(cp_hb.stdout.strip() + "\n")
+                        hb_fed = True
+            if hb_fed and store_file.exists():
+                srows = [json.loads(ln) for ln in store_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                hbs = [r for r in srows if r.get("stream") == "hb"]
+                if hbs:
+                    shipped_hb = hbs[-1]
+                    break
             time.sleep(0.25)
     finally:
         proc.terminate()
         proc.wait(timeout=5)
 
-    assert hb_event is not None, f"timed out waiting for full U17 metrics on {metrics_url}; last samples={samples[:20]}"
-    assert hb_event["discards"] == 0, f"expected discards=0 (dial_err_corr drops must be benign): {hb_event}"
-    assert hb_event["connlog_dropped"] == 502, hb_event
-    assert hb_event["connlog_errors"] == 1, hb_event
-    assert hb_event["structured_fallback_sources"] == ["journald:sing-box-entry"], hb_event
-    by_src = {r["source"]: r for r in hb_event["inputs"]}
+    assert shipped_hb is not None, f"timed out waiting for shipped hb event in {store_file}"
+    assert shipped_hb["discards"] == 0, f"expected discards=0 (dial_err_corr + prom_internal_filter benign): {shipped_hb}"
+    assert shipped_hb["connlog_dropped"] == 502, shipped_hb
+    assert shipped_hb["connlog_errors"] == 2, shipped_hb
+    assert shipped_hb["structured_fallback_sources"] == ["journald:sing-box-entry"], shipped_hb
+    assert "ship_run" in shipped_hb and isinstance(shipped_hb.get("ship_seq"), int), shipped_hb
+    by_src = {r["source"]: r for r in shipped_hb["inputs"]}
     cfip_in = by_src["journald:cfip"]
-    assert cfip_in["lines_parsed"] == 2 and cfip_in["lines_dropped_expected"] == 1 and cfip_in["lines_rejected"] == 1, cfip_in
+    assert cfip_in["lines_parsed"] == 2 and cfip_in["lines_dropped_expected"] == 1 and cfip_in["lines_rejected"] == 2, cfip_in
     assert cfip_in["structured_text_opens"] == 2 and cfip_in["structured_native_opens"] == 1 and cfip_in["structured_text_dial_errors"] == 1, cfip_in
     entry_in = by_src["journald:sing-box-entry"]
     assert entry_in["structured_text_opens"] == 1 and entry_in["structured_native_opens"] == 0 and entry_in["structured_text_dial_errors"] == 0, entry_in
 
     # Verify the shipped conn event arrived at store with verified DNS & partial=False
     store_rows = [json.loads(ln) for ln in store_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(store_rows) == 1, store_rows
-    assert store_rows[0]["stream"] == "conn"
-    assert store_rows[0]["dst_name"] == "alpha.example" and store_rows[0]["dst_name_source"] == "dns"
-    assert store_rows[0]["partial"] is False
-
-    # Verify parse_hb.vrl preserves EVERY U17 structured/connlog field intact
-    parsed_hb = _run_vrl("parse_hb.vrl", [{"message": json.dumps(hb_event)}])
-    assert len(parsed_hb) == 1 and parsed_hb[0]["_hb_kind"] == "emit", parsed_hb
-    assert parsed_hb[0]["connlog_dropped"] == 502
-    assert parsed_hb[0]["connlog_errors"] == 1
-    assert parsed_hb[0]["structured_fallback_sources"] == ["journald:sing-box-entry"]
-    p_by_src = {r["source"]: r for r in parsed_hb[0]["inputs"]}
-    assert p_by_src["journald:cfip"]["structured_text_opens"] == 2
-    assert p_by_src["journald:cfip"]["structured_native_opens"] == 1
-    assert p_by_src["journald:cfip"]["structured_text_dial_errors"] == 1
-    assert p_by_src["journald:sing-box-entry"]["structured_text_opens"] == 1
+    conn_rows = [r for r in store_rows if r.get("stream") == "conn"]
+    assert len(conn_rows) == 1, conn_rows
+    assert conn_rows[0]["dst_name"] == "alpha.example" and conn_rows[0]["dst_name_source"] == "dns"
+    assert conn_rows[0]["partial"] is False
 
 
 def test_nixos_pp_bin_arg_re_across_all_parsers() -> None:
@@ -2268,19 +2313,33 @@ def test_nixos_pp_bin_arg_re_across_all_parsers() -> None:
 
     bad_paths = [
         "/run/current-system/sw/bin/curl secret-arg",
+        "/run/current-system/sw/sbin/iptables secret-arg",
+        "/run/booted-system/sw/bin/curl secret-arg",
+        "/var/run/current-system/sw/bin/curl secret-arg",
         "/run/wrappers/bin/sudo secret-arg",
         "/etc/profiles/per-user/alice/bin/python3 secret-arg",
+        "/etc/profiles/per-user/alice/sbin/foo secret-arg",
+        "/nix/var/nix/profiles/system/sw/bin/curl secret-arg",
+        "/nix/var/nix/profiles/per-user/alice/profile/bin/curl secret-arg",
         "/home/alice/.nix-profile/bin/curl secret-arg",
         "/home/alice/.local/state/nix/profile/bin/curl secret-arg",
+        "/home/alice/.local/bin/mytool secret-arg",
         "/nix/profile/bin/curl secret-arg",
         "/nix/var/nix/profiles/default/bin/curl secret-arg",
         "/root/.nix-profile/bin/curl secret-arg",
+        "/root/.local/state/nix/profile/bin/curl secret-arg",
+        "/opt/homebrew/sbin/nginx secret-arg",
+        "//usr/bin/curl secret-arg",
+        "/run/current-system/sw//bin/curl secret-arg",
     ]
     good_paths = [
         "/run/current-system/sw/bin/curl",
+        "/run/booted-system/sw/bin/curl",
         "/run/wrappers/bin/sudo (deleted)",
         "/etc/profiles/per-user/alice/bin/python3",
         "/home/alice/.nix-profile/bin/curl",
+        "/home/alice/.local/bin/mytool",
+        "/root/.local/state/nix/profile/bin/curl",
     ]
 
     # 1. parse_proxy.vrl (reduced mode)
@@ -2356,3 +2415,198 @@ def test_nixos_pp_bin_arg_re_across_all_parsers() -> None:
     for j, p in enumerate(good_paths):
         row = fin_out[len(bad_paths) + j]
         assert row["partial"] is False and row["process_path"] == p, f"finalize_conn dropped valid {p}: {row}"
+
+
+def test_dial_err_corr_state_machine_and_restart_isolation(tmp_path: Path) -> None:
+    """R4-3 + R4-6: exercise dial_err_corr.lua state transitions directly on Vector:
+    active entries dedup, settled late-dup suppression, early_conns reverse arrival (within &
+    outside 15s TTL), unbacked/duplicate text_dial_error drop, post-grace _native_open_countable=false,
+    expired b.entries (>900s) not matching structured_conn, unkeyed passthrough, and _inv_id
+    restart isolation."""
+    vrl = HERE / "vector"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    in_file = tmp_path / "in.ndjson"
+    out_file = tmp_path / "out.ndjson"
+
+    t0 = 1_700_000_000
+    events = [
+        # 1. Unkeyed text_open + structured_conn -> both pass through
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_ts_s": t0, "tag": "unkeyed-to"},
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_ts_s": t0 + 1, "tag": "unkeyed-sc"},
+        # 2. Active entries duplicate text_open dedup (only first emits text_open) + single native match + settled dup suppress
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "1", "_ts_s": t0 + 2, "tag": "dup1-a"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "1", "_ts_s": t0 + 3, "tag": "dup1-b"},
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "1", "_ts_s": t0 + 4, "tag": "match1"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "1", "_ts_s": t0 + 5, "tag": "settled-dup1"},
+        # 3. Restart isolation: SAME conn_id=1 under NEW _inv_id="inv2" within 15s -> MUST NOT be suppressed by inv1's settled!
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "1", "_ts_s": t0 + 6, "tag": "restart-inv2"},
+        # 4. Unbacked text_dial_error dropped; backed text_dial_error claimed once, second dropped
+        {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "99", "_ts_s": t0 + 7, "tag": "unbacked-de"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "2", "_ts_s": t0 + 8, "tag": "open2"},
+        {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "2", "_ts_s": t0 + 9, "tag": "de2-first"},
+        {"_proxy_kind": "text_dial_error", "_metric_source": "journald:u1", "_inv_id": "inv1", "conn_id": "2", "_ts_s": t0 + 10, "tag": "de2-second"},
+        # 5. Stale open on quiet source u2 (t0+10) followed past startup grace (>900s) by uncountable structured_conn -> expired entry MUST NOT match!
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "5", "_ts_s": t0 + 10, "tag": "stale-open"},
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "5", "_ts_s": t0 + 1000, "_native_open_countable": False, "tag": "stale-sc"},
+        # 6. Post-startup-grace reverse-order early_conns: structured_conn before text_open within 15s emits BOTH text_open + native_open
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "3", "_ts_s": t0 + 1005, "tag": "early-sc"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "3", "_ts_s": t0 + 1010, "tag": "early-to"},
+        # 7. Post-startup-grace unbacked countable structured_conn (no text_open ever arrives) -> stays in early_conns, emits nothing
+        {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "4", "_ts_s": t0 + 1020, "tag": "unbacked-postgrace-sc"},
+        # Sentinel event at the end so we know Vector finished processing all prior events
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_ts_s": t0 + 1030, "tag": "sentinel-end"},
+    ]
+    in_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    cfg = {
+        "data_dir": str(data_dir),
+        "sources": {"in": {"type": "file", "include": [str(in_file)], "read_from": "beginning"}},
+        "transforms": {
+            "parse": {"type": "remap", "inputs": ["in"], "source": ". = parse_json!(.message)"},
+            "corr": {
+                "type": "lua",
+                "version": "2",
+                "inputs": ["parse"],
+                "hooks": {"process": "process"},
+                "source": (vrl / "dial_err_corr.lua").read_text(encoding="utf-8"),
+            },
+        },
+        "sinks": {"out": {"type": "file", "inputs": ["corr"], "path": str(out_file), "encoding": {"codec": "json"}}},
+    }
+    cfg_path = tmp_path / "corr.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    proc = subprocess.Popen(["vector", "--quiet", "--config", str(cfg_path)])
+    rows: list[dict[str, Any]] = []
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if out_file.exists():
+                parsed = [json.loads(ln) for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if any(r.get("tag") == "sentinel-end" for r in parsed):
+                    rows = parsed
+                    break
+            time.sleep(0.15)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    emitted = [(r.get("tag"), r.get("_corr_emit")) for r in rows]
+    assert emitted == [
+        ("unkeyed-to", "text_open"),
+        ("unkeyed-sc", "native_open"),
+        ("dup1-a", "text_open"),
+        ("match1", "native_open"),
+        ("restart-inv2", "text_open"),
+        ("open2", "text_open"),
+        ("de2-first", "text_dial_error"),
+        ("stale-open", "text_open"),
+        ("early-to", "text_open"),
+        ("early-to", "native_open"),
+        ("sentinel-end", "text_open"),
+    ], f"unexpected dial_err_corr transitions: {emitted}"
+
+
+def test_outbound_mask_parse_hb_and_obs_hb_emit_validation() -> None:
+    """R4-4: verify mask.vrl RFC 3339 _time/retention guard & per-class allowlists,
+    parse_hb.vrl strict envelope/U17 negative checks, and obs-hb-emit.py Prometheus
+    required-label / dup-label / negative-value / counters_unread validation."""
+    hb_mod = _load_hb_emit()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    # 1. mask.vrl rejects out-of-window timestamps and non-hypervisor kfw/guest streams
+    mask_rows = [
+        {"stream": "conn", "_time": "+10000-01-01T00:00:00.000000Z", "_msg": "bad-y10k"},
+        {"stream": "conn", "_time": "1970-01-01T00:00:00.000001Z", "_msg": "bad-1970"},
+        {"stream": "kfw", "_time": now_iso, "_msg": "bad-kfw-on-cos"},
+        {"stream": "conn", "_time": now_iso, "_msg": "ok-conn"},
+    ]
+    mask_out = _run_vrl("mask.vrl", mask_rows)
+    assert mask_out[0]["_outbound_reject_reason"] == "out_of_window", mask_out[0]
+    assert mask_out[1]["_outbound_reject_reason"] == "out_of_window", mask_out[1]
+    assert mask_out[2]["_outbound_reject_reason"] == "disallowed_stream", mask_out[2]
+    assert "_outbound_reject_reason" not in mask_out[3], mask_out[3]
+
+    # 2. parse_hb.vrl rejects bad schema_v, impossible calendar date, negative U17 counters,
+    #    duplicate input sources, empty fallback list, and clears clock_synced on bad offset
+    base_hb = {
+        "schema_v": 1,
+        "_time": now_iso,
+        "_msg": "hb test",
+        "event_id": "v1:0123456789abcdef01234567",
+        "host": "cos-gz-proxy",
+        "class": "cos",
+        "stream": "hb",
+        "boot_id": "11111111-2222-4333-8444-555555555555",
+        "interval_s": 60,
+        "inputs": [{"source": "journald:cfip", "lines_read": 0, "lines_parsed": 0, "lines_dropped_expected": 0, "lines_rejected": 0}],
+        "buffer_bytes": 0,
+        "buffer_max_bytes": 268435488,
+        "discards": 0,
+        "clock_offset_ms": 0.0,
+        "clock_synced": True,
+    }
+    bad_schema = dict(base_hb, schema_v=2)
+    bad_cal = dict(base_hb, _time="2026-02-31T25:60:65Z")
+    bad_neg_cld = dict(base_hb, connlog_dropped=-1)
+    bad_empty_sfs = dict(base_hb, structured_fallback_sources=[])
+    bad_dup_src = dict(base_hb, inputs=[base_hb["inputs"][0], base_hb["inputs"][0]])
+    bad_offset = dict(base_hb, clock_offset_ms="nan-str", clock_synced=True)
+    hb_out = _run_vrl(
+        "parse_hb.vrl",
+        [{"message": json.dumps(d)} for d in (bad_schema, bad_cal, bad_neg_cld, bad_empty_sfs, bad_dup_src, bad_offset)],
+    )
+    assert hb_out[0]["_hb_kind"] == "rejected"
+    assert hb_out[1]["_hb_kind"] == "rejected"
+    assert hb_out[2]["counters_unread"] is True and "connlog_dropped" in hb_out[2]["unparsed_fields"]
+    assert hb_out[3]["counters_unread"] is True and "structured_fallback_sources" in hb_out[3]["unparsed_fields"]
+    assert hb_out[4]["counters_unread"] is True and "inputs" in hb_out[4]["unparsed_fields"]
+    assert hb_out[5]["clock_synced"] is False and "clock_offset_ms" in hb_out[5]["unparsed_fields"]
+
+    # 3. obs-hb-emit.py rejects missing source label, dup label, negative value, and omits U17 counters on counters_unread
+    _, err_missing = hb_mod.parse_prometheus_checked("obs_structured_text_opens_total 12\n")
+    assert err_missing == "prom_missing_label:obs_structured_text_opens_total:source", err_missing
+    _, err_dup = hb_mod.parse_prometheus_checked('obs_structured_text_opens_total{source="a",source="b"} 1\n')
+    assert err_dup == "prom_dup_label:obs_structured_text_opens_total:source", err_dup
+    _, err_neg = hb_mod.parse_prometheus_checked("obs_connlog_dropped_total -3\n")
+    assert err_neg == "prom_negative_value:obs_connlog_dropped_total", err_neg
+    unread_ev = hb_mod.build_hb_event(
+        host="cos-gz-proxy",
+        host_class="cos",
+        boot_id="11111111-2222-4333-8444-555555555555",
+        interval_s=60,
+        configured_sources=["journald:cfip"],
+        samples=[],
+        configured_buffer_max_bytes=268435488,
+        clock_offset_ms=0.0,
+        clock_synced=True,
+        metrics_ok=False,
+        scrape_error="test_fail",
+        include_connlog_dropped=True,
+        structured_sources=["journald:cfip"],
+    )
+    assert unread_ev["counters_unread"] is True
+    assert "connlog_dropped" not in unread_ev and "connlog_errors" not in unread_ev and "structured_fallback_sources" not in unread_ev
+
+    # 4. Zero-fallback boundary: text_opens == text_dial_errors must NOT emit structured_fallback_sources
+    all_failed_samples = [
+        ("vector_component_sent_events_total", {"component_id": "store"}, 1.0),
+        ("obs_structured_text_opens_total", {"source": "journald:cfip"}, 3.0),
+        ("obs_structured_text_dial_errors_total", {"source": "journald:cfip"}, 3.0),
+    ]
+    ok_ev = hb_mod.build_hb_event(
+        host="cos-gz-proxy",
+        host_class="cos",
+        boot_id="11111111-2222-4333-8444-555555555555",
+        interval_s=60,
+        configured_sources=["journald:cfip"],
+        samples=all_failed_samples,
+        configured_buffer_max_bytes=268435488,
+        clock_offset_ms=0.0,
+        clock_synced=True,
+        include_connlog_dropped=True,
+        structured_sources=["journald:cfip"],
+    )
+    assert ok_ev["connlog_dropped"] == 0
+    assert "connlog_errors" not in ok_ev
+    assert "structured_fallback_sources" not in ok_ev
