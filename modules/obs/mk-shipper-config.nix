@@ -97,7 +97,7 @@ let
   rawProxyUnitExpr = lib.concatMapStringsSep " || " (
     u: "._SYSTEMD_UNIT == ${builtins.toJSON u}"
   ) effectiveProxyUnits;
-  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[\d+\s+[^\]]+\]\s+)?(?:conn-log:|dns:\s|router:\s+found\s+process\s+path:)|\[\d+\s+[^\]]+\]\s+(?:inbound/|outbound/|endpoint/|connection:\s))'';
+  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[[^\n\]]*\]\s+)?(?:conn-log:|dns:\s|router:\s+found\s+process\s+path:)|\[\d+\s+[^\]]+\]\s+(?:inbound/|outbound/|endpoint/|connection:\s))|(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[[^\n\]]*\]\s+)?(?:outbound/(?:oix|urltest|selector)(?:\[|:|\s|$)|(?:router|connection):\s+outbound\s+not\s+found(?::|\s|$)|connection:\s+(?:open\s+(?:packet\s+)?connection\s+to\b|listen\s+packet\s+connection\b)))'';
   proxyUnitExpr =
     if cfg.proxyStructured then
       if (cfg.proxyMessageRegex or null) != null then

@@ -14,24 +14,41 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "canary" {
     "_metric_source": "journald:canary",
   }
 } else {
+  schema_ok = exists(doc.schema_v) && is_integer(doc.schema_v) && int!(doc.schema_v) == 1
   cid = string(doc.canary_id) ?? ""
   thost = downcase(string(doc.target_host) ?? "")
-  tport = int(doc.target_port) ?? 0
-  dial_ok = bool(doc.dial_ok) ?? false
+  tport = if exists(doc.target_port) && is_integer(doc.target_port) { int!(doc.target_port) } else { 0 }
+  dial_ok, dial_ok_err = bool(doc.dial_ok)
   event_id = string(doc.event_id) ?? ""
   time_utc = string(doc._time) ?? ""
-  raw_boot = downcase(string(doc.boot_id) ?? "")
-  boot_id = if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+  time_re_ok = match(time_utc, r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z$')
+  _parsed_ts, ts_err = parse_timestamp(time_utc, format: "%+")
+  time_ok = time_re_ok && ts_err == null
+
+  has_boot = exists(doc.boot_id)
+  raw_boot = if has_boot && is_string(doc.boot_id) { downcase(string!(doc.boot_id)) } else { "" }
+  boot_id = if !has_boot {
+    env_boot_id
+  } else if is_string(doc.boot_id) && match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
     raw_boot
   } else {
-    env_boot_id
+    ""
   }
 
-  ok = cid != "" &&
-       match(thost, r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') &&
+  bad_id_re = r'(?i)(?:://|[/?#\\\s\x00-\x1f\x7f]|^(?:https?|ftp|wss?|file|data|javascript):)'
+  fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]|[a-z][a-z0-9-]*[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z]|[a-z0-9][a-z0-9-]*[a-z][a-z0-9-]*[a-z0-9])$'
+  ok = schema_ok &&
+       cid != "" &&
+       length(cid) <= 128 &&
+       !match(cid, bad_id_re) &&
+       boot_id != "" &&
+       dial_ok_err == null &&
+       length(thost) <= 253 &&
+       !match(thost, r'[a-z0-9-]{64}') &&
+       match(thost, fqdn_re) &&
        tport >= 1 && tport <= 65535 &&
        match(event_id, r'^v1:[0-9a-f]{24}$') &&
-       match(time_utc, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$')
+       time_ok
 
   if !ok {
     . = {
@@ -44,7 +61,7 @@ if jerr != null || !is_object(doc) || (string(doc.stream) ?? "") != "canary" {
       "_canary_kind": "emit",
       "schema_v": 1,
       "_time": time_utc,
-      "_msg": slice!(msg, 0, 512),
+      "_msg": truncate(msg, 512),
       "event_id": event_id,
       "host": host_cfg,
       "class": class_cfg,

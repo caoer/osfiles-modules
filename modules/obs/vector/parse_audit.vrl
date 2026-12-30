@@ -61,14 +61,15 @@ if jerr != null || !is_object(doc) {
   # while allowing canonical systemd `\x[0-9a-f]{2}` escapes in `cgroup`/`systemd_unit`,
   # left-truncated `.../` paths on `cwd`/`script_path`, and valid spaced macOS `.app` /
   # `Library/Application Support/...` paths.
-  bad_id_re = r'(?i)(?:://|[/?#\\\s\x00-\x1f\x7f]|^(?:https?|ftp|wss?|file|data|javascript):)'
-  bad_tag_re = r'(?i)(?:://|[/?#\\\x00-\x1f\x7f]|^(?:https?|ftp|wss?|file|data|javascript):)'
-  bad_model_re = r'(?i)(?:://|[?#\\\x00-\x1f\x7f]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+  bad_id_re = r'(?i)(?:[\s\x00-\x1f\x7f/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|[^\s@]+:[^\s@]+@)'
+  bad_tag_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
+  bad_model_re = r'(?i)(?:://|[?#\\\x00-\x1f\x7f]|/view/|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
   bad_cg_re = r'(?i)(?:://|[?#\s\\\x00-\x1f\x7f]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
   bad_cwd_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
   bad_exe_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-  bad_sp_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\.(?:py|sh|rb|pl|js|ts|mjs|cjs)\s+\S|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin)/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  bad_sp_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\.(?:py|sh|rb|pl|js|ts|mjs|cjs)\s+\S|\s[^\s/]+\.(?:csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
   dotdot_seg_re = r'(?:^|/)\.\.(?:/|$)'
 
   if !base_ok {
@@ -91,7 +92,7 @@ if jerr != null || !is_object(doc) {
     launcher_ok = !has_launcher || (is_string(doc.launcher) && launcher != "" && !match(launcher, bad_id_re))
     has_model = exists(doc.model)
     model = if has_model && is_string(doc.model) { string!(doc.model) } else { "" }
-    model_ok = !has_model || (is_string(doc.model) && model != "" && !match(model, bad_model_re))
+    model_ok = !has_model || (is_string(doc.model) && model != "" && model == strip_whitespace(model) && !match(model, bad_model_re))
     has_sb = exists(doc.spawned_by)
     spawned_by = if has_sb && is_string(doc.spawned_by) { string!(doc.spawned_by) } else { "" }
     sb_ok = !has_sb || (is_string(doc.spawned_by) && spawned_by != "" && !match(spawned_by, bad_id_re))
@@ -152,8 +153,8 @@ if jerr != null || !is_object(doc) {
           anc_ok = false
         } else {
           ex = string!(item.exe)
-          ex_nodel = replace(ex, r' \(deleted\)$', "")
-          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) {
+          ex_nodel = replace(replace(ex, r' \(deleted\)$', ""), r'/{2,}', "/")
+          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) || match(ex_nodel, pp_dot_seg_re) || match(ex_nodel, dotdot_seg_re) {
             anc_ok = false
           } else {
             clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
@@ -164,7 +165,8 @@ if jerr != null || !is_object(doc) {
     has_sp = exists(doc.script_path)
     sp = if has_sp && is_string(doc.script_path) { string!(doc.script_path) } else { "" }
     sp_body = replace(sp, r'^\.\.\.', "")
-    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_body, dotdot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_body, pp_bin_arg_re))
+    sp_norm = replace(sp_body, r'/{2,}', "/")
+    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_norm, dotdot_seg_re) && !match(sp_norm, pp_dot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_norm, pp_bin_arg_re))
     has_sunit = exists(doc.systemd_unit)
     sunit = if has_sunit && is_string(doc.systemd_unit) { string!(doc.systemd_unit) } else { "" }
     sunit_norm = replace(sunit, r'\\x[0-9a-f]{2}', "_")
@@ -210,7 +212,7 @@ if jerr != null || !is_object(doc) {
     rid = string(doc.request_id) ?? ""
     has_model = exists(doc.model)
     model = if has_model && is_string(doc.model) { string!(doc.model) } else { "" }
-    model_ok = !has_model || (is_string(doc.model) && model != "" && !match(model, bad_model_re))
+    model_ok = !has_model || (is_string(doc.model) && model != "" && model == strip_whitespace(model) && !match(model, bad_model_re))
     has_prof = exists(doc.profile)
     prof = if has_prof && is_string(doc.profile) { string!(doc.profile) } else { "" }
     prof_ok = !has_prof || (is_string(doc.profile) && prof != "" && !match(prof, bad_id_re))
@@ -262,8 +264,8 @@ if jerr != null || !is_object(doc) {
           anc_ok = false
         } else {
           ex = string!(item.exe)
-          ex_nodel = replace(ex, r' \(deleted\)$', "")
-          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) {
+          ex_nodel = replace(replace(ex, r' \(deleted\)$', ""), r'/{2,}', "/")
+          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) || match(ex_nodel, pp_dot_seg_re) || match(ex_nodel, dotdot_seg_re) {
             anc_ok = false
           } else {
             clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
@@ -274,10 +276,11 @@ if jerr != null || !is_object(doc) {
     has_sp = exists(doc.script_path)
     sp = if has_sp && is_string(doc.script_path) { string!(doc.script_path) } else { "" }
     sp_body = replace(sp, r'^\.\.\.', "")
-    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_body, dotdot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_body, pp_bin_arg_re))
+    sp_norm = replace(sp_body, r'/{2,}', "/")
+    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_norm, dotdot_seg_re) && !match(sp_norm, pp_dot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_norm, pp_bin_arg_re))
     has_lmodel = exists(doc.launch_model)
     lmodel = if has_lmodel && is_string(doc.launch_model) { string!(doc.launch_model) } else { "" }
-    lmodel_ok = !has_lmodel || (is_string(doc.launch_model) && lmodel != "" && !match(lmodel, bad_model_re))
+    lmodel_ok = !has_lmodel || (is_string(doc.launch_model) && lmodel != "" && lmodel == strip_whitespace(lmodel) && !match(lmodel, bad_model_re))
     has_sunit = exists(doc.systemd_unit)
     sunit = if has_sunit && is_string(doc.systemd_unit) { string!(doc.systemd_unit) } else { "" }
     sunit_norm = replace(sunit, r'\\x[0-9a-f]{2}', "_")

@@ -90,15 +90,18 @@ inv_id = if raw_inv != "" { raw_inv } else if raw_pid != "" { boot_id + ":pid:" 
 
 fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]|[a-z][a-z0-9-]*[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z]|[a-z0-9][a-z0-9-]*[a-z][a-z0-9-]*[a-z0-9])$'
 single_label_re = r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
-tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\=]|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):)'
+tag_url_re = r'(?i)(?:[/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
+tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
 tag_balanced_brackets_re = r'^[^\[\]]*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\][^\[\]]*)*$'
 elapsed_re = r'^(?:[0-9]+h(?:[0-9]+m)?(?:[0-9]+(?:\.[0-9]+)?s)?|[0-9]+m(?:[0-9]+(?:\.[0-9]+)?s)?|[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s))$'
+err_url_wrap_re = r'(?:^|:\s+)(?:Get|Post|Head) "https?://(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(?::\d{1,5})?(?:/[a-zA-Z0-9._-]+)*/?": '
+err_unsafe_re = r'(?i)(?:[\x00-\x1f\x7f]|://|/view/|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@|x509:|remote error:\s*tls:\s*(?:(?:bad|unknown|unsupported|expired|revoked)\s+certificate|certificate\s+required)|did not accept ECH|answered the decoy address|\b(?:unexpected )?panic\b|\b40[13]\s+(?:unauthorized|forbidden)\b|snell: server error 1\b|certificate signed by unknown authority|certificate has expired)'
 
 ident = string(.SYSLOG_IDENTIFIER) ?? ""
 transport_ok = (string(._TRANSPORT) ?? "") == "journal"
-raw_json = strip_whitespace(string(.message) ?? "")
 
 if ident == conn_log_ident {
+  raw_json = strip_whitespace(string(.message) ?? "")
   rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
   rt_us, rt_err = parse_int(rt_us_str, base: 10)
   if !transport_ok || rt_err != null || rt_us <= 0 || !starts_with(raw_json, "{") {
@@ -126,9 +129,7 @@ if ident == conn_log_ident {
 
       inbound = if exists(doc.inbound) && is_string(doc.inbound) { string!(doc.inbound) } else { "" }
       outbound = if exists(doc.outbound) && is_string(doc.outbound) { string!(doc.outbound) } else { "" }
-      # Reject URL-shaped values (`://`, paths, query/fragment, scheme prefixes) in tags/users so
-      # synthetic URLs can never survive into `conn` fields or `_msg` (contract § 1, A26).
-      tag_url_re = r'(?i)(?:[/?#\\]|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):)'
+      # Reject URL-shaped or credential-bearing values in tags/users symmetrically with text paths (contract § 1, A26).
       bad_tags = strip_whitespace(inbound) == "" || strip_whitespace(outbound) == "" ||
                  match(inbound, r'[\x00-\x1f\x7f]') || match(outbound, r'[\x00-\x1f\x7f]') ||
                  match(inbound, tag_url_re) || match(outbound, tag_url_re)
@@ -297,7 +298,8 @@ if ident == conn_log_ident {
         }
         raw_ou = if ou_present { string!(doc.os_user) } else { "" }
         if raw_ou != "" {
-          if match(raw_ou, tag_url_re) || match(raw_ou, r'\x00') {
+          ou_ctrl_spaced = replace(raw_ou, r'[\x01-\x1f\x7f]', " ")
+          if match(raw_ou, tag_url_re) || match(ou_ctrl_spaced, tag_url_re) || match(raw_ou, r'\x00') {
             ev.partial = true
           } else if match(raw_ou, r'[\x01-\x1f\x7f]') {
             ev.os_user = replace(raw_ou, r'[\x01-\x1f\x7f]', "?")
@@ -325,7 +327,8 @@ if ident == conn_log_ident {
         }
         raw_iu = if iu_present { string!(doc.inbound_user) } else { "" }
         if raw_iu != "" {
-          if match(raw_iu, tag_url_re) || match(raw_iu, r'\x00') {
+          iu_ctrl_spaced = replace(raw_iu, r'[\x01-\x1f\x7f]', " ")
+          if match(raw_iu, tag_url_re) || match(iu_ctrl_spaced, tag_url_re) || match(raw_iu, r'\x00') {
             ev.partial = true
           } else if match(raw_iu, r'[\x01-\x1f\x7f]') {
             ev.inbound_user = replace(raw_iu, r'[\x01-\x1f\x7f]', "?")
@@ -352,10 +355,13 @@ if ident == conn_log_ident {
   # optional `[conn_id duration]` decoration; never strip ANSI escapes inside tags,
   # destinations, or process paths (A13, contract § 1).
   raw_text_orig = string(.message) ?? ""
-  raw_text_bad_ctrl = match(raw_text_orig, r'[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f]') || starts_with(raw_text_orig, "\t") || ends_with(raw_text_orig, "\t")
+  raw_text_bad_ctrl = match(raw_text_orig, r'[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f]') || match(raw_text_orig, r'(?:^\s*\t|\t\s*$)')
   orig_text_msg = strip_whitespace(raw_text_orig)
   raw_msg = orig_text_msg
-  if !raw_text_bad_ctrl && match(orig_text_msg, r'\x1b') {
+  # Always strip recognized leading logger-header ANSI SGR codes even when
+  # raw_text_bad_ctrl is true so ANSI+control-byte lines still dispatch to their
+  # family and classify `rejected` instead of silently falling through to `ignore`.
+  if match(orig_text_msg, r'\x1b') {
     hdr_ansi, hdr_ansi_err = parse_regex(
       orig_text_msg,
       r'^(?P<hdr>(?:\x1b\[[0-9;]*m)*(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2}(?:\x1b\[[0-9;]*m)* +)?(?:\x1b\[[0-9;]*m)*(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\x1b\[[0-9;]*m)*(?:\[\d+\])?(?:\x1b\[[0-9;]*m)* +(?:(?:\x1b\[[0-9;]*m)*\[(?:\x1b\[[0-9;]*m)*\d+(?:\x1b\[[0-9;]*m)* +(?:[^\x00-\x1f\x7f\]]|\x1b\[[0-9;]*m)+\](?:\x1b\[[0-9;]*m)* +)?)'
@@ -365,6 +371,25 @@ if ident == conn_log_ident {
       if length(orig_text_msg) > length(ha_s) {
         raw_msg = strip_ansi_escape_codes(ha_s) + slice!(orig_text_msg, length(ha_s))
       }
+    } else {
+      hdr_ansi2, hdr_ansi2_err = parse_regex(
+        orig_text_msg,
+        r'^(?P<hdr>(?:\x1b\[[0-9;]*m)*(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2}(?:\x1b\[[0-9;]*m)* +)?(?:\x1b\[[0-9;]*m)*(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\x1b\[[0-9;]*m)*(?:\[\d+\])?(?:\x1b\[[0-9;]*m)*\s+)'
+      )
+      if hdr_ansi2_err == null {
+        ha_s2 = string!(hdr_ansi2.hdr)
+        if length(orig_text_msg) > length(ha_s2) {
+          raw_msg = strip_ansi_escape_codes(ha_s2) + slice!(orig_text_msg, length(ha_s2))
+        }
+      }
+    }
+  }
+  text_date_bad = false
+  td_m, td_err = parse_regex(raw_msg, r'^(?:[-+]\d{4}\s+)?(?P<ymd>\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}\s+')
+  if td_err == null {
+    _, td_ts_err = parse_timestamp(string!(td_m.ymd) + "T00:00:00Z", format: "%+")
+    if td_ts_err != null {
+      text_date_bad = true
     }
   }
   dns_m, dns_err = parse_regex(
@@ -372,41 +397,48 @@ if ident == conn_log_ident {
     r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?dns:\s+(?:exchanged|cached|refreshed)\s+(?P<rtype>A|AAAA)\s+(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.?\s+(?P<ttl>[0-9]+)\s+IN\s+(?P<rtype2>A|AAAA)\s+(?P<ip>[^\x00-\x1f\x7f\s]+)$'
   )
   if dns_err == null {
-    rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
-    rt_us, rt_err = parse_int(rt_us_str, base: 10)
-    dns_ts_ok = false
-    if rt_err == null && rt_us > 0 {
-      _, dns_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
-      dns_ts_ok = dns_ts_err == null
-    }
-    rtype = string!(dns_m.rtype)
-    rtype2 = string!(dns_m.rtype2)
-    fqdn = downcase(string!(dns_m.fqdn))
-    ip_str = string!(dns_m.ip)
-    ttl_raw, ttl_err = parse_int(dns_m.ttl, base: 10)
-    valid_ttl = ttl_err == null && ttl_raw >= 0 && ttl_raw <= 4294967295
-    valid_fqdn = fqdn != "invalid.invalid" && length(fqdn) <= 253 && !match(fqdn, r'[a-z0-9-]{64}') && !is_ipv4(fqdn) && !is_ipv6(fqdn) && match(fqdn, fqdn_re)
-    valid_ip = (rtype == "A" && rtype2 == "A" && is_ipv4(ip_str)) || (rtype == "AAAA" && rtype2 == "AAAA" && is_ipv6(ip_str))
-    if dns_ts_ok && valid_fqdn && valid_ip && valid_ttl {
-      ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+    if raw_text_bad_ctrl || text_date_bad {
       . = {
-        "_proxy_kind": "dns_answer",
+        "_proxy_kind": "rejected",
         "_metric_source": source_label,
-        "boot_id": boot_id,
-        "_dns_ip": ip_str,
-        "_dns_fqdn": fqdn,
-        "_dns_ttl": ttl_clamped,
-        "_dns_ts_us": rt_us,
       }
     } else {
-      . = { "_proxy_kind": "ignore" }
+      rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
+      rt_us, rt_err = parse_int(rt_us_str, base: 10)
+      dns_ts_ok = false
+      if rt_err == null && rt_us > 0 {
+        _, dns_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
+        dns_ts_ok = dns_ts_err == null
+      }
+      rtype = string!(dns_m.rtype)
+      rtype2 = string!(dns_m.rtype2)
+      fqdn = downcase(string!(dns_m.fqdn))
+      ip_str = string!(dns_m.ip)
+      ttl_raw, ttl_err = parse_int(dns_m.ttl, base: 10)
+      valid_ttl = ttl_err == null && ttl_raw >= 0 && ttl_raw <= 4294967295
+      valid_fqdn = fqdn != "invalid.invalid" && length(fqdn) <= 253 && !match(fqdn, r'[a-z0-9-]{64}') && !is_ipv4(fqdn) && !is_ipv6(fqdn) && match(fqdn, fqdn_re)
+      valid_ip = (rtype == "A" && rtype2 == "A" && is_ipv4(ip_str)) || (rtype == "AAAA" && rtype2 == "AAAA" && is_ipv6(ip_str))
+      if dns_ts_ok && valid_fqdn && valid_ip && valid_ttl {
+        ttl_clamped = if ttl_raw < 60 { 60 } else if ttl_raw > 3600 { 3600 } else { ttl_raw }
+        . = {
+          "_proxy_kind": "dns_answer",
+          "_metric_source": source_label,
+          "boot_id": boot_id,
+          "_dns_ip": ip_str,
+          "_dns_fqdn": fqdn,
+          "_dns_ttl": ttl_clamped,
+          "_dns_ts_us": rt_us,
+        }
+      } else {
+        . = { "_proxy_kind": "ignore" }
+      }
     }
   } else {
     warn_m, warn_err = parse_regex(
       raw_msg,
-      r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?conn-log:\s+conn_log\s+(?P<kind>open failed|encode failed|write failed|queue overflow)(?::\s+.*?)?\s+\(dropped_delta=(?P<delta>\d+),\s+dropped=\d+,\s+write_errors=\d+\)$'
+      r'^(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2} +)?ERROR(?:\[\d+\])? +(?:\[\d+ +[^\]]+\] +)?conn-log:\s+conn_log\s+(?P<kind>open failed|encode failed|write failed|queue overflow)(?::\s+.*?)?\s+\(dropped_delta=(?P<delta>\d+),\s+dropped=\d+,\s+write_errors=\d+\)$'
     )
-    if warn_err == null {
+    if !raw_text_bad_ctrl && !text_date_bad && warn_err == null {
       d, d_err = parse_int(warn_m.delta, base: 10)
       if d_err != null || d < 0 {
         . = {
@@ -430,21 +462,21 @@ if ident == conn_log_ident {
           . = { "_proxy_kind": "ignore" }
         }
       }
-    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?conn-log:') {
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[[^\n\]]*\]\s+)?conn-log:') {
       . = {
         "_proxy_kind": "rejected",
         "_metric_source": source_label,
       }
-    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?router:\s+found process path:') {
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+(?:\[[^\n\]]*\]\s+)?router:\s+found process path:') {
       # Route truncated/malformed/ambiguous `router: found process path:` stdout lines
       # to `rejected` while ignoring complete well-formed `sing-box` INFO process-path lines.
       orig_msg = string(.message) ?? ""
       raw_pp_parts = split(orig_msg, "found process path:", limit: 2)
       raw_pp_tail = if length(raw_pp_parts) == 2 { replace(string!(raw_pp_parts[1]), r'[\r\n]+$', "") } else { "" }
-      raw_pp_ok = length(raw_pp_parts) == 2 && !match(raw_pp_tail, r'[\x00-\x1f\x7f]')
+      raw_pp_ok = !raw_text_bad_ctrl && !text_date_bad && length(raw_pp_parts) == 2 && !match(raw_pp_tail, r'[\x00-\x1f\x7f]')
       pp_m, pp_err = parse_regex(
         raw_msg,
-        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+router:\s+found process path:\s+(?P<path>/[^\x00-\x1f\x7f\t\r\n]+?),\s+(?:user:\s+[a-zA-Z0-9._-]+|user id:\s+-?\d+)$'
+        r'^(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2} +)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])? +\[\d+ +[^\]]+\] +router:\s+found process path:\s+(?P<path>/[^\x00-\x1f\x7f\t\r\n]+?),\s+(?:user:\s+[a-zA-Z0-9._-]+|user id:\s+-?\d+)$'
       )
       valid_pp = raw_pp_ok && pp_err == null && !match(string!(pp_m.path), r',\s+(?:user|user id):')
       if valid_pp {
@@ -515,7 +547,7 @@ if ident == conn_log_ident {
         if !is_conn_family {
           . = { "_proxy_kind": "ignore" }
         } else {
-          kf_tag_ok = kf_has_tag_pair && strip_whitespace(kf_tag) != "" && !match(kf_tag, tag_bad_re) && !contains(kf_tag, ": ") && match(kf_tag, tag_balanced_brackets_re)
+          kf_tag_ok = !raw_text_bad_ctrl && !text_date_bad && kf_has_tag_pair && strip_whitespace(kf_tag) != "" && !match(kf_tag, tag_bad_re) && !contains(kf_tag, ": ") && match(kf_tag, tag_balanced_brackets_re)
           kf_kind = "rejected"
           if kf_cid_ok && kf_tag_ok {
             if match(kf_rest, r'^(?:\[[^\]]+\]\s+)?connection\s+(?:closed|finished)(?::\s+.*)?$') {
@@ -676,79 +708,345 @@ if ident == conn_log_ident {
           }
         }
       }
-    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+connection:\s+open\s+(?:packet\s+)?connection\s+to\s+') {
-      # Keyed outbound dial failure: `sing-box-sor` logs `outbound connection to ...`
-      # on dial attempt and only emits `sing-box-conn` JSON after the dial succeeds.
-      # Emit validated failed outbound dials with `conn_id` for strict `(source, conn_id)`
-      # correlation in `proxy_dial_err_corr` against counted `text_open` events.
-      de_m, de_err = parse_regex(
+    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[[^\n\]]*\]\s+)?(?:connection:\s+(?:open\s+(?:packet\s+)?connection\s+to\b|listen\s+packet\s+connection\b|outbound\s+not\s+found(?::|\s|$))|router:\s+outbound\s+not\s+found(?::|\s|$)|outbound/(?:oix|urltest|selector)(?:\[|:|\s|$))') {
+      # Unified fail-closed ERROR/FATAL/PANIC handler for keyed outbound dial failures
+      # (`connection: open` / `connection: listen packet connection` -> `text_dial_error`)
+      # and sing-box-oix `outbound/{oix,urltest,selector}` + `outbound not found` parity
+      # (valid bounded routine errors stay `ignore` or `text_dial_error`; malformed,
+      # security, credential, or FATAL/PANIC targeted errors classify `rejected`).
+      is_targeted_oix = match(raw_msg, r'(?:outbound/(?:oix|urltest|selector)(?:\[|:|\s|$)|(?:router|connection):\s+outbound\s+not\s+found(?::|\s|$))')
+      so_emit_dial_err = false
+      so_ok = false
+      so_force_reject = false
+      so_cid = ""
+      so_onf_cand = ""
+      so_oix_proto = ""
+      so_oix_tag = ""
+      so_oix_reason = ""
+      so_allow_bare_dial = false
+      so_h, so_h_err = parse_regex(
         raw_msg,
-        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[(?P<cid>\d+)\s+(?P<elapsed>[^\]]+)\]\s+connection:\s+open\s+(?:packet\s+)?connection\s+to\s+(?P<dest>\[[^\]]+\](?::\d+)?|\S+)\s+using\s+(?:outbound|endpoint)/[^\s\[:]+\[(?P<tail>.+)$'
+        r'^(?P<pfx>(?:(?:[-+](?:0[0-9]|1[0-4])[0-5][0-9] +)?[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) +(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] +)?(?P<level>ERROR|FATAL|PANIC)(?:\[\d+\])? +)'
       )
-      de_ok = false
-      de_cid = ""
-      if !raw_text_bad_ctrl && de_err == null {
-        de_cid = string!(de_m.cid)
-        de_cid_i, de_cid_err = parse_int(de_cid, base: 10)
-        de_cid_ok = match(de_cid, r'^\d{1,10}$') && de_cid_err == null && de_cid_i >= 0 && de_cid_i <= 4294967295 && match(string!(de_m.elapsed), elapsed_re)
-        de_parts = split(string!(de_m.tail), "]: ", limit: 2)
-        de_tag = if length(de_parts) == 2 { string!(de_parts[0]) } else { "" }
-        de_reason = if length(de_parts) == 2 { strip_whitespace(string!(de_parts[1])) } else { "" }
-        de_tag_ok = length(de_parts) == 2 && strip_whitespace(de_tag) != "" && !match(de_tag, tag_bad_re) && !contains(de_tag, ": ") && match(de_tag, tag_balanced_brackets_re) && de_reason != ""
-        if de_cid_ok && de_tag_ok {
-          de_dest = string!(de_m.dest)
-          if starts_with(de_dest, "[") {
-            if ends_with(de_dest, "]") {
-              # Resolved IP slice emitted after DNS resolution, e.g. `[45.79.9.117]`,
-              # `[23.157.120.14,2602:fa69:1:1::14]` (`sing-box` comma-joined), or `[45.79.9.117 2606:4700::1]`.
-              de_inner = slice!(de_dest, 1, length(de_dest) - 1)
-              if de_inner != "" {
-                de_addrs = split(de_inner, r'(?:, |[, ])')
-                all_ips = length(de_addrs) > 0
-                for_each(de_addrs) -> |_i, addr| {
-                  if !(is_ipv4(addr) || is_ipv6(addr)) {
-                    all_ips = false
+      so_level = if so_h_err == null { string!(so_h.level) } else { "" }
+      if so_level == "FATAL" || so_level == "PANIC" {
+        so_force_reject = true
+      }
+      if !raw_text_bad_ctrl && !text_date_bad && so_h_err == null && so_level == "ERROR" && length(raw_msg) > length(string!(so_h.pfx)) {
+        so_body = slice!(raw_msg, length(string!(so_h.pfx)))
+        so_rest = so_body
+        so_cid_bad = false
+        so_has_cid = false
+        if starts_with(so_body, "[") {
+          so_cm, so_cm_err = parse_regex(so_body, r'^(?P<pfx>\[(?P<cid>\d+) +(?P<elapsed>[^\]]+)\] +)')
+          if so_cm_err == null && length(so_body) > length(string!(so_cm.pfx)) {
+            so_cid = string!(so_cm.cid)
+            so_cid_i, so_cid_err = parse_int(so_cid, base: 10)
+            if match(so_cid, r'^\d{1,10}$') && so_cid_err == null && so_cid_i >= 0 && so_cid_i <= 4294967295 && match(string!(so_cm.elapsed), elapsed_re) {
+              so_has_cid = true
+              so_rest = slice!(so_body, length(string!(so_cm.pfx)))
+            } else {
+              so_cid_bad = true
+            }
+          } else {
+            so_cid_bad = true
+          }
+        }
+        if !so_cid_bad {
+          if starts_with(so_rest, "connection: open connection to ") || starts_with(so_rest, "connection: open packet connection to ") {
+            de_m, de_err = parse_regex(
+              so_rest,
+              r'^(?P<pfx>connection: +open (?:packet )?connection to (?P<dest>\[[^\]]+\](?::\d+)?|\S+) using (?:outbound|endpoint)/(?P<proto>[a-z0-9][a-z0-9_-]*)\[)'
+            )
+            if de_err == null && length(so_rest) > length(string!(de_m.pfx)) {
+              de_tail = slice!(so_rest, length(string!(de_m.pfx)))
+              de_parts = split(de_tail, "]: ", limit: 2)
+              de_tag = if length(de_parts) == 2 { string!(de_parts[0]) } else { "" }
+              de_reason = if length(de_parts) == 2 { strip_whitespace(string!(de_parts[1])) } else { "" }
+              de_proto = string!(de_m.proto)
+              de_reason_unsafe = de_reason != "" && (match(de_reason, r'(?i)/view/') || match(replace(de_reason, err_url_wrap_re, ": "), err_unsafe_re))
+              if de_reason_unsafe {
+                so_force_reject = true
+              }
+              de_tag_ok = length(de_parts) == 2 && de_tag != "" && de_tag == strip_whitespace(de_tag) && !match(de_tag, tag_bad_re) && !contains(de_tag, ": ") && match(de_tag, tag_balanced_brackets_re) && de_reason != "" && !de_reason_unsafe
+              if de_tag_ok {
+                de_dest = string!(de_m.dest)
+                de_dest_countable = false
+                de_dest_noncountable = false
+                if so_has_cid && (de_dest == ":0" || de_dest == "sp.v2.udp-over-tcp.arpa:0" || de_dest == "sp.udp-over-tcp.arpa:0") {
+                  de_dest_noncountable = true
+                } else if starts_with(de_dest, "[") {
+                  if ends_with(de_dest, "]") {
+                    de_inner = slice!(de_dest, 1, length(de_dest) - 1)
+                    if de_inner != "" && length(de_inner) <= 4096 {
+                      de_addrs = split(de_inner, r'(?:, |[, ])', limit: 65)
+                      all_ips = length(de_addrs) > 0 && length(de_addrs) <= 64
+                      for_each(de_addrs) -> |_i, addr| {
+                        if all_ips {
+                          if !(is_ipv4(addr) || is_ipv6(addr)) {
+                            all_ips = false
+                          }
+                        }
+                      }
+                      if all_ips {
+                        de_dest_countable = true
+                      }
+                    }
+                  } else {
+                    de6, de6_err = parse_regex(de_dest, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
+                    if de6_err == null {
+                      de_p = parse_int(de6.port, base: 10) ?? 0
+                      if is_ipv6(string!(de6.ip)) && de_p >= 1 && de_p <= 65535 {
+                        de_dest_countable = true
+                      }
+                    }
+                  }
+                } else {
+                  de4, de4_err = parse_regex(de_dest, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
+                  if de4_err == null {
+                    de_h = string!(de4.host)
+                    de_p = parse_int(de4.port, base: 10) ?? 0
+                    if de_p >= 1 && de_p <= 65535 {
+                      if is_ipv4(de_h) {
+                        de_dest_countable = true
+                      } else {
+                        de_dh = downcase(replace(de_h, r'\.$', ""))
+                        if de_dh != "invalid.invalid" && length(de_dh) <= 253 && !match(de_dh, r'[a-z0-9-]{64}') && !is_ipv4(de_dh) && !is_ipv6(de_dh) && match(de_dh, fqdn_re) {
+                          de_dest_countable = true
+                        } else if (so_has_cid && de_dh == "invalid.invalid") || (match(de_dh, single_label_re) && match(de_dh, r'[a-z]')) {
+                          de_dest_noncountable = true
+                        }
+                      }
+                    }
                   }
                 }
-                if all_ips {
-                  de_ok = true
-                }
-              }
-            } else {
-              de6, de6_err = parse_regex(de_dest, r'^\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$')
-              if de6_err == null {
-                de_p = parse_int(de6.port, base: 10) ?? 0
-                if is_ipv6(string!(de6.ip)) && de_p >= 1 && de_p <= 65535 {
-                  de_ok = true
+                if de_dest_countable || de_dest_noncountable {
+                  if so_has_cid && de_dest_countable {
+                    so_emit_dial_err = true
+                  }
+                  if starts_with(de_reason, "outbound not found: ") {
+                    is_targeted_oix = true
+                    so_onf_cand = slice!(de_reason, 20)
+                  } else if de_proto == "oix" || ((de_proto == "urltest" || de_proto == "selector") && (starts_with(de_reason, "node ") || contains(de_reason, "snell"))) {
+                    so_oix_proto = de_proto
+                    so_oix_tag = de_tag
+                    so_oix_reason = de_reason
+                    so_allow_bare_dial = true
+                  } else {
+                    so_ok = true
+                  }
                 }
               }
             }
-          } else {
-            de4, de4_err = parse_regex(de_dest, r'^(?P<host>[^:\s/]+):(?P<port>\d+)$')
-            if de4_err == null {
-              de_h = string!(de4.host)
-              de_p = parse_int(de4.port, base: 10) ?? 0
-              if de_p >= 1 && de_p <= 65535 {
-                if is_ipv4(de_h) {
-                  de_ok = true
+          } else if starts_with(so_rest, "connection: listen packet connection ") {
+            lp_m, lp_err = parse_regex(
+              so_rest,
+              r'^(?P<pfx>connection: +listen packet connection using +(?:using +)?(?:outbound|endpoint)/(?P<proto>[a-z0-9][a-z0-9_-]*)\[)'
+            )
+            if lp_err == null && length(so_rest) > length(string!(lp_m.pfx)) {
+              lp_tail = slice!(so_rest, length(string!(lp_m.pfx)))
+              lp_parts = split(lp_tail, "]: ", limit: 2)
+              lp_tag = if length(lp_parts) == 2 { string!(lp_parts[0]) } else { "" }
+              lp_reason = if length(lp_parts) == 2 { strip_whitespace(string!(lp_parts[1])) } else { "" }
+              lp_proto = string!(lp_m.proto)
+              lp_reason_unsafe = lp_reason != "" && (match(lp_reason, r'(?i)/view/') || match(replace(lp_reason, err_url_wrap_re, ": "), err_unsafe_re))
+              if lp_reason_unsafe {
+                so_force_reject = true
+              }
+              lp_tag_ok = length(lp_parts) == 2 && lp_tag != "" && lp_tag == strip_whitespace(lp_tag) && !match(lp_tag, tag_bad_re) && !contains(lp_tag, ": ") && match(lp_tag, tag_balanced_brackets_re) && lp_reason != "" && !lp_reason_unsafe
+              if lp_tag_ok {
+                if so_has_cid {
+                  so_emit_dial_err = true
+                }
+                if starts_with(lp_reason, "outbound not found: ") {
+                  is_targeted_oix = true
+                  so_onf_cand = slice!(lp_reason, 20)
+                } else if lp_proto == "oix" || ((lp_proto == "urltest" || lp_proto == "selector") && (starts_with(lp_reason, "node ") || contains(lp_reason, "snell"))) {
+                  so_oix_proto = lp_proto
+                  so_oix_tag = lp_tag
+                  so_oix_reason = lp_reason
+                  so_allow_bare_dial = true
                 } else {
-                  de_dh = downcase(replace(de_h, r'\.$', ""))
-                  if de_dh != "invalid.invalid" && length(de_dh) <= 253 && !match(de_dh, r'[a-z0-9-]{64}') && !is_ipv4(de_dh) && !is_ipv6(de_dh) && match(de_dh, fqdn_re) {
-                    de_ok = true
-                  }
+                  so_ok = true
+                }
+              }
+            }
+          } else if so_has_cid && starts_with(so_rest, "router: outbound not found: ") {
+            so_onf_cand = slice!(so_rest, 28)
+          } else if so_has_cid && starts_with(so_rest, "connection: outbound not found: ") {
+            so_onf_cand = slice!(so_rest, 32)
+          } else if starts_with(so_rest, "outbound/oix[") || starts_with(so_rest, "outbound/urltest[") || starts_with(so_rest, "outbound/selector[") {
+            so_oh, so_oh_err = parse_regex(so_rest, r'^outbound/(?P<proto>oix|urltest|selector)\[(?P<tail>.+)$')
+            if so_oh_err == null {
+              so_proto = string!(so_oh.proto)
+              so_parts = split(string!(so_oh.tail), "]: ", limit: 2)
+              so_tag = if length(so_parts) == 2 { string!(so_parts[0]) } else { "" }
+              if length(so_parts) == 2 && so_tag != "" && so_tag == strip_whitespace(so_tag) && !match(so_tag, tag_bad_re) && !contains(so_tag, ": ") && match(so_tag, tag_balanced_brackets_re) {
+                so_ebody = string!(so_parts[1])
+                if starts_with(so_ebody, "outbound not found: ") {
+                  so_onf_cand = slice!(so_ebody, 20)
+                } else if so_proto == "oix" || (so_proto == "urltest" && starts_with(so_ebody, "node ")) {
+                  so_oix_proto = so_proto
+                  so_oix_tag = so_tag
+                  so_oix_reason = so_ebody
                 }
               }
             }
           }
         }
       }
-      if de_ok {
+      if !so_ok && so_onf_cand != "" {
+        if so_onf_cand == strip_whitespace(so_onf_cand) &&
+           length(so_onf_cand) <= 128 &&
+           !match(so_onf_cand, tag_bad_re) &&
+           !match(so_onf_cand, err_unsafe_re) &&
+           !contains(so_onf_cand, ": ") &&
+           match(so_onf_cand, tag_balanced_brackets_re) {
+          so_ok = true
+        }
+      }
+      if !so_ok && so_oix_proto != "" {
+        so_ut = ""
+        if so_oix_proto == "oix" {
+          so_opfx = "node " + so_oix_tag + ": "
+          if so_oix_reason == so_opfx + "snell reply: snell: server error 2: request denied" ||
+             so_oix_reason == so_opfx + "snell reply: snell: server error 4: setup failed" {
+            so_ok = true
+          } else if starts_with(so_oix_reason, so_opfx) {
+            so_ut = slice!(so_oix_reason, length(so_opfx))
+          } else if so_allow_bare_dial && !starts_with(so_oix_reason, "node ") {
+            so_ut = so_oix_reason
+          }
+        } else if starts_with(so_oix_reason, "node ") {
+          so_up = split(slice!(so_oix_reason, 5), ": ", limit: 2)
+          so_un = if length(so_up) == 2 { string!(so_up[0]) } else { "" }
+          so_ur = if length(so_up) == 2 { string!(so_up[1]) } else { "" }
+          if length(so_up) == 2 && so_un != "" && so_un == strip_whitespace(so_un) && !match(so_un, tag_bad_re) && !contains(so_un, ": ") && match(so_un, tag_balanced_brackets_re) {
+            if so_ur == "snell reply: snell: server error 2: request denied" ||
+               so_ur == "snell reply: snell: server error 4: setup failed" {
+              so_ok = true
+            } else {
+              so_ut = so_ur
+            }
+          }
+        }
+        if !so_ok && so_ut != "" {
+          if so_ut == "tls: handshake: context deadline exceeded" ||
+             so_ut == "tls: handshake: context canceled" ||
+             so_ut == "tls: handshake: operation was canceled" ||
+             so_ut == "tls: handshake: i/o timeout" ||
+             so_ut == "tls: handshake: EOF" ||
+             so_ut == "tls: handshake: unexpected EOF" ||
+             so_ut == "tcp: context deadline exceeded" ||
+             so_ut == "tcp: context canceled" ||
+             so_ut == "tcp: operation was canceled" ||
+             so_ut == "tcp: i/o timeout" ||
+             (so_allow_bare_dial && (so_ut == "EOF" ||
+               so_ut == "unexpected EOF" ||
+               so_ut == "i/o timeout" ||
+               so_ut == "context deadline exceeded" ||
+               so_ut == "context canceled" ||
+               so_ut == "operation was canceled")) {
+            so_ok = true
+          } else if length(so_ut) <= 256 && (starts_with(so_ut, "tcp: dial tcp") || (so_allow_bare_dial && starts_with(so_ut, "dial tcp")) || starts_with(so_ut, "tls: handshake: ")) {
+            so_net = ""
+            so_ep1 = ""
+            so_ep2 = ""
+            so_ep1_min = 1
+            so_m = false
+            if starts_with(so_ut, "tcp: dial tcp") || (so_allow_bare_dial && starts_with(so_ut, "dial tcp")) {
+              so_tm, so_terr = parse_regex(
+                so_ut,
+                r'^(?P<pfx>(?:tcp: )?dial (?P<net>tcp[46]?) (?P<a1>\S+?)(?:->(?P<a2>\S+?))?: )'
+              )
+              if so_terr == null && length(so_ut) > length(string!(so_tm.pfx)) {
+                so_es = slice!(so_ut, length(string!(so_tm.pfx)))
+                if so_es == "i/o timeout" ||
+                   so_es == "EOF" ||
+                   so_es == "context deadline exceeded" ||
+                   so_es == "context canceled" ||
+                   so_es == "operation was canceled" ||
+                   so_es == "connect: connection refused" ||
+                   so_es == "connect: connection timed out" ||
+                   so_es == "connect: network is unreachable" ||
+                   so_es == "connect: no route to host" ||
+                   so_es == "connect: connection reset by peer" ||
+                   so_es == "connection reset by peer" ||
+                   so_es == "use of closed network connection" {
+                  so_m = true
+                  so_net = string!(so_tm.net)
+                  so_ep1 = string!(so_tm.a1)
+                  so_ep2 = if is_string(so_tm.a2) { string!(so_tm.a2) } else { "" }
+                  if so_ep2 != "" { so_ep1_min = 0 }
+                }
+              }
+            } else if starts_with(so_ut, "tls: handshake: read tcp") || starts_with(so_ut, "tls: handshake: write tcp") {
+              so_hm, so_herr = parse_regex(
+                so_ut,
+                r'^(?P<pfx>tls: handshake: (?P<op>read|write) (?P<net>tcp[46]?) (?P<b1>\S+?)->(?P<b2>\S+?): )'
+              )
+              if so_herr == null && length(so_ut) > length(string!(so_hm.pfx)) {
+                so_op = string!(so_hm.op)
+                so_es = slice!(so_ut, length(string!(so_hm.pfx)))
+                so_eok = so_es == "i/o timeout" ||
+                         so_es == "EOF" ||
+                         so_es == "context deadline exceeded" ||
+                         so_es == "context canceled" ||
+                         so_es == "operation was canceled" ||
+                         so_es == "connection reset by peer" ||
+                         so_es == "use of closed network connection" ||
+                         (so_op == "read" && (so_es == "unexpected EOF" || so_es == "read: connection reset by peer" || so_es == "read: connection timed out")) ||
+                         (so_op == "write" && (so_es == "write: broken pipe" || so_es == "write: connection reset by peer" || so_es == "broken pipe"))
+                if so_eok {
+                  so_m = true
+                  so_net = string!(so_hm.net)
+                  so_ep1 = string!(so_hm.b1)
+                  so_ep2 = string!(so_hm.b2)
+                }
+              }
+            }
+            if so_m {
+              so_v6 = starts_with(so_ep1, "[")
+              so_fam_ok = (so_net == "tcp" || (so_net == "tcp4" && !so_v6) || (so_net == "tcp6" && so_v6)) &&
+                          (so_ep2 == "" || starts_with(so_ep2, "[") == so_v6)
+              if so_fam_ok {
+                so_eps = if so_ep2 != "" { [so_ep1, so_ep2] } else { [so_ep1] }
+                so_all_ok = true
+                for_each(so_eps) -> |idx, ep| {
+                  min_p = if idx == 0 { so_ep1_min } else { 1 }
+                  ep_ok = false
+                  if so_v6 {
+                    e6, e6_err = parse_regex(ep, r'^\[(?P<ip>[^\]]+)\]:(?P<port>0|[1-9][0-9]{0,4})$')
+                    if e6_err == null {
+                      ep_p, ep_pe = parse_int(e6.port, base: 10)
+                      if ep_pe == null && is_ipv6(string!(e6.ip)) && ep_p >= min_p && ep_p <= 65535 {
+                        ep_ok = true
+                      }
+                    }
+                  } else {
+                    e4, e4_err = parse_regex(ep, r'^(?P<ip>[^:\s]+):(?P<port>0|[1-9][0-9]{0,4})$')
+                    if e4_err == null {
+                      ep_p, ep_pe = parse_int(e4.port, base: 10)
+                      if ep_pe == null && is_ipv4(string!(e4.ip)) && ep_p >= min_p && ep_p <= 65535 {
+                        ep_ok = true
+                      }
+                    }
+                  }
+                  if !ep_ok { so_all_ok = false }
+                }
+                if so_all_ok { so_ok = true }
+              }
+            }
+          }
+        }
+      }
+      if so_ok && so_emit_dial_err {
         rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
         rt_us, rt_err = parse_int(rt_us_str, base: 10)
         out_de = {
           "_proxy_kind": "text_dial_error",
           "_metric_source": source_label,
-          "conn_id": de_cid,
+          "conn_id": so_cid,
         }
         if inv_id != "" {
           out_de._inv_id = inv_id
@@ -761,250 +1059,15 @@ if ident == conn_log_ident {
           }
         }
         . = out_de
-      } else {
+      } else if so_ok {
         . = { "_proxy_kind": "ignore" }
-      }
-    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[\d+\s+[^\]]+\]\s+connection:\s+listen\s+packet\s+connection\s+using\s+') {
-      # Keyed UDP proxy outbound packet dial failure (e.g. shadowsocks UoT/multiplex,
-      # anytls, vless, socks): correlated by `(source, conn_id)` in `proxy_dial_err_corr`
-      # so only failures backed by a counted `text_open` (never destination-less packet
-      # sockets) increment `obs_structured_text_dial_errors_total`.
-      lp_m, lp_err = parse_regex(
-        raw_msg,
-        r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?ERROR(?:\[\d+\])?\s+\[(?P<cid>\d+)\s+(?P<elapsed>[^\]]+)\]\s+connection:\s+listen\s+packet\s+connection\s+using\s+(?:using\s+)?(?:outbound|endpoint)/[^\s\[:]+\[(?P<tail>.+)$'
-      )
-      lp_ok = false
-      lp_cid = ""
-      if !raw_text_bad_ctrl && lp_err == null {
-        lp_cid = string!(lp_m.cid)
-        lp_cid_i, lp_cid_err = parse_int(lp_cid, base: 10)
-        lp_cid_ok = match(lp_cid, r'^\d{1,10}$') && lp_cid_err == null && lp_cid_i >= 0 && lp_cid_i <= 4294967295 && match(string!(lp_m.elapsed), elapsed_re)
-        lp_parts = split(string!(lp_m.tail), "]: ", limit: 2)
-        lp_tag = if length(lp_parts) == 2 { string!(lp_parts[0]) } else { "" }
-        lp_reason = if length(lp_parts) == 2 { strip_whitespace(string!(lp_parts[1])) } else { "" }
-        lp_tag_ok = length(lp_parts) == 2 && strip_whitespace(lp_tag) != "" && !match(lp_tag, tag_bad_re) && !contains(lp_tag, ": ") && match(lp_tag, tag_balanced_brackets_re) && lp_reason != ""
-        if lp_cid_ok && lp_tag_ok {
-          lp_ok = true
-        }
-      }
-      if lp_ok {
-        rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
-        rt_us, rt_err = parse_int(rt_us_str, base: 10)
-        out_lp = {
-          "_proxy_kind": "text_dial_error",
-          "_metric_source": source_label,
-          "conn_id": lp_cid,
-        }
-        if inv_id != "" {
-          out_lp._inv_id = inv_id
-        }
-        if rt_err == null && rt_us > 0 {
-          _, lp_ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
-          lp_ts_s = to_int(rt_us / 1000000)
-          if lp_ts_err == null && lp_ts_s >= 946684800 && lp_ts_s <= 4102444800 {
-            out_lp._ts_s = lp_ts_s
-          }
-        }
-        . = out_lp
-      } else {
-        . = { "_proxy_kind": "ignore" }
-      }
-    } else if match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[\d+\s+[^\]]+\]\s+)?(?:outbound/(?:oix|urltest|selector)\[|(?:router|connection): outbound not found:)') {
-      # Parity with parse_proxy.vrl for sing-box-oix outbound/{oix,urltest,selector}
-      # and standalone outbound-not-found errors: strictly bounded routine failures
-      # stay `_proxy_kind = "ignore"` (honoring contract § 6.1 structured counter
-      # invariants), while unknown, malformed, security (ECH/x509/decoy), credential,
-      # or FATAL/PANIC lines classify as `_proxy_kind = "rejected"`.
-      so_ok = false
-      if !raw_text_bad_ctrl {
-        so_h, so_h_err = parse_regex(
-          raw_msg,
-          r'^(?P<pfx>(?:(?:[-+](?:0[0-9]|1[0-4])[0-5][0-9] +)?[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) +(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] +)?(?P<level>ERROR|FATAL|PANIC)(?:\[\d+\])? +)'
-        )
-        if so_h_err == null && string!(so_h.level) == "ERROR" && length(raw_msg) > length(string!(so_h.pfx)) {
-          so_body = slice!(raw_msg, length(string!(so_h.pfx)))
-          so_rest = so_body
-          so_cid_bad = false
-          so_has_cid = false
-          if starts_with(so_body, "[") {
-            so_cm, so_cm_err = parse_regex(so_body, r'^(?P<pfx>\[(?P<cid>\d+) +(?P<elapsed>[^\]]+)\] +)')
-            if so_cm_err == null && length(so_body) > length(string!(so_cm.pfx)) {
-              so_cid = string!(so_cm.cid)
-              so_cid_i, so_cid_err = parse_int(so_cid, base: 10)
-              if match(so_cid, r'^\d{1,10}$') && so_cid_err == null && so_cid_i >= 0 && so_cid_i <= 4294967295 && match(string!(so_cm.elapsed), elapsed_re) {
-                so_has_cid = true
-                so_rest = slice!(so_body, length(string!(so_cm.pfx)))
-              } else {
-                so_cid_bad = true
-              }
-            } else {
-              so_cid_bad = true
-            }
-          }
-          if !so_cid_bad {
-            if so_has_cid && starts_with(so_rest, "router: outbound not found: ") {
-              so_onf = slice!(so_rest, 28)
-              if so_onf != "" && so_onf == strip_whitespace(so_onf) && !match(so_onf, tag_bad_re) && !contains(so_onf, ": ") && match(so_onf, tag_balanced_brackets_re) {
-                so_ok = true
-              }
-            } else if so_has_cid && starts_with(so_rest, "connection: outbound not found: ") {
-              so_onf = slice!(so_rest, 32)
-              if so_onf != "" && so_onf == strip_whitespace(so_onf) && !match(so_onf, tag_bad_re) && !contains(so_onf, ": ") && match(so_onf, tag_balanced_brackets_re) {
-                so_ok = true
-              }
-            } else if starts_with(so_rest, "outbound/oix[") || starts_with(so_rest, "outbound/urltest[") || starts_with(so_rest, "outbound/selector[") {
-              so_proto = if starts_with(so_rest, "outbound/oix[") {
-                "oix"
-              } else if starts_with(so_rest, "outbound/urltest[") {
-                "urltest"
-              } else {
-                "selector"
-              }
-              so_tail = if so_proto == "oix" {
-                slice!(so_rest, 13)
-              } else if so_proto == "urltest" {
-                slice!(so_rest, 17)
-              } else {
-                slice!(so_rest, 18)
-              }
-              so_parts = split(so_tail, "]: ", limit: 2)
-              so_tag = if length(so_parts) == 2 { string!(so_parts[0]) } else { "" }
-              if length(so_parts) == 2 && so_tag != "" && so_tag == strip_whitespace(so_tag) && !match(so_tag, tag_bad_re) && !contains(so_tag, ": ") && match(so_tag, tag_balanced_brackets_re) {
-                so_ebody = string!(so_parts[1])
-                if starts_with(so_ebody, "outbound not found: ") {
-                  so_onf = slice!(so_ebody, 20)
-                  if so_onf != "" && so_onf == strip_whitespace(so_onf) && !match(so_onf, tag_bad_re) && !contains(so_onf, ": ") && match(so_onf, tag_balanced_brackets_re) {
-                    so_ok = true
-                  }
-                } else if so_proto == "oix" || (so_proto == "urltest" && starts_with(so_ebody, "node ")) {
-                  so_ut = ""
-                  if so_proto == "oix" {
-                    so_opfx = "node " + so_tag + ": "
-                    if so_ebody == so_opfx + "snell reply: snell: server error 2: request denied" ||
-                       so_ebody == so_opfx + "snell reply: snell: server error 4: setup failed" {
-                      so_ok = true
-                    } else if starts_with(so_ebody, so_opfx) {
-                      so_ut = slice!(so_ebody, length(so_opfx))
-                    }
-                  } else {
-                    so_up = split(slice!(so_ebody, 5), ": ", limit: 2)
-                    so_un = if length(so_up) == 2 { string!(so_up[0]) } else { "" }
-                    if length(so_up) == 2 && so_un != "" && so_un == strip_whitespace(so_un) && !match(so_un, tag_bad_re) && match(so_un, tag_balanced_brackets_re) {
-                      so_ut = string!(so_up[1])
-                    }
-                  }
-                  if !so_ok && so_ut != "" {
-                    if so_ut == "tls: handshake: context deadline exceeded" ||
-                       so_ut == "tls: handshake: context canceled" ||
-                       so_ut == "tls: handshake: i/o timeout" ||
-                       so_ut == "tls: handshake: EOF" ||
-                       so_ut == "tls: handshake: unexpected EOF" ||
-                       so_ut == "tcp: context deadline exceeded" ||
-                       so_ut == "tcp: context canceled" ||
-                       so_ut == "tcp: i/o timeout" {
-                      so_ok = true
-                    } else if starts_with(so_ut, "tcp: dial tcp") || starts_with(so_ut, "tls: handshake: ") {
-                      so_net = ""
-                      so_ep1 = ""
-                      so_ep2 = ""
-                      so_ep1_min = 1
-                      so_m = false
-                      if starts_with(so_ut, "tcp: dial tcp") {
-                        so_tm, so_terr = parse_regex(
-                          so_ut,
-                          r'^(?P<pfx>tcp: dial (?P<net>tcp[46]?) (?P<a1>\S+?)(?:->(?P<a2>\S+?))?: )'
-                        )
-                        if so_terr == null && length(so_ut) > length(string!(so_tm.pfx)) {
-                          so_es = slice!(so_ut, length(string!(so_tm.pfx)))
-                          if so_es == "i/o timeout" ||
-                             so_es == "EOF" ||
-                             so_es == "context deadline exceeded" ||
-                             so_es == "context canceled" ||
-                             so_es == "connect: connection refused" ||
-                             so_es == "connect: connection timed out" ||
-                             so_es == "connect: network is unreachable" ||
-                             so_es == "connect: no route to host" ||
-                             so_es == "connect: connection reset by peer" ||
-                             so_es == "connection reset by peer" ||
-                             so_es == "use of closed network connection" {
-                            so_m = true
-                            so_net = string!(so_tm.net)
-                            so_ep1 = string!(so_tm.a1)
-                            so_ep2 = if is_string(so_tm.a2) { string!(so_tm.a2) } else { "" }
-                            if so_ep2 != "" { so_ep1_min = 0 }
-                          }
-                        }
-                      } else if starts_with(so_ut, "tls: handshake: read tcp") || starts_with(so_ut, "tls: handshake: write tcp") {
-                        so_hm, so_herr = parse_regex(
-                          so_ut,
-                          r'^(?P<pfx>tls: handshake: (?P<op>read|write) (?P<net>tcp[46]?) (?P<b1>\S+?)->(?P<b2>\S+?): )'
-                        )
-                        if so_herr == null && length(so_ut) > length(string!(so_hm.pfx)) {
-                          so_op = string!(so_hm.op)
-                          so_es = slice!(so_ut, length(string!(so_hm.pfx)))
-                          so_eok = so_es == "i/o timeout" ||
-                                   so_es == "EOF" ||
-                                   so_es == "context deadline exceeded" ||
-                                   so_es == "context canceled" ||
-                                   so_es == "connection reset by peer" ||
-                                   so_es == "use of closed network connection" ||
-                                   (so_op == "read" && (so_es == "unexpected EOF" || so_es == "read: connection reset by peer" || so_es == "read: connection timed out")) ||
-                                   (so_op == "write" && (so_es == "write: broken pipe" || so_es == "write: connection reset by peer" || so_es == "broken pipe"))
-                          if so_eok {
-                            so_m = true
-                            so_net = string!(so_hm.net)
-                            so_ep1 = string!(so_hm.b1)
-                            so_ep2 = string!(so_hm.b2)
-                          }
-                        }
-                      }
-                      if so_m {
-                        so_v6 = starts_with(so_ep1, "[")
-                        so_fam_ok = (so_net == "tcp" || (so_net == "tcp4" && !so_v6) || (so_net == "tcp6" && so_v6)) &&
-                                    (so_ep2 == "" || starts_with(so_ep2, "[") == so_v6)
-                        if so_fam_ok {
-                          so_eps = if so_ep2 != "" { [so_ep1, so_ep2] } else { [so_ep1] }
-                          so_all_ok = true
-                          for_each(so_eps) -> |idx, ep| {
-                            min_p = if idx == 0 { so_ep1_min } else { 1 }
-                            ep_ok = false
-                            if so_v6 {
-                              e6, e6_err = parse_regex(ep, r'^\[(?P<ip>[^\]]+)\]:(?P<port>0|[1-9][0-9]{0,4})$')
-                              if e6_err == null {
-                                ep_p, ep_pe = parse_int(e6.port, base: 10)
-                                if ep_pe == null && is_ipv6(string!(e6.ip)) && ep_p >= min_p && ep_p <= 65535 {
-                                  ep_ok = true
-                                }
-                              }
-                            } else {
-                              e4, e4_err = parse_regex(ep, r'^(?P<ip>[^:\s]+):(?P<port>0|[1-9][0-9]{0,4})$')
-                              if e4_err == null {
-                                ep_p, ep_pe = parse_int(e4.port, base: 10)
-                                if ep_pe == null && is_ipv4(string!(e4.ip)) && ep_p >= min_p && ep_p <= 65535 {
-                                  ep_ok = true
-                                }
-                              }
-                            }
-                            if !ep_ok { so_all_ok = false }
-                          }
-                          if so_all_ok { so_ok = true }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      if so_ok {
-        . = { "_proxy_kind": "ignore" }
-      } else {
+      } else if is_targeted_oix || so_force_reject {
         . = {
           "_proxy_kind": "rejected",
           "_metric_source": source_label,
         }
+      } else {
+        . = { "_proxy_kind": "ignore" }
       }
     } else if starts_with(raw_msg, "{") {
       mis_doc, mis_err = parse_json(raw_msg)

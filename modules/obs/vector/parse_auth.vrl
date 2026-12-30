@@ -289,7 +289,7 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
         "user": u,
         "result": "session_close",
       }
-    } else if match(msg, r'^(?:Connection from |Accepted key |Postponed publickey for |User child is on pid |Received disconnect from |Disconnected from |Disconnecting (?:authenticating|invalid) user .* \S+ port \d+:\s+Too many authentication failures(?:\s+\[preauth\])?$|Connection closed by (?:user \S+ |\S+ )?.*port \d+|Connection reset by |Closing connection to |Transferred: |srclimit_penalise:|drop connection #\d+ from |PerSourcePenalties logging rate-limited:\s+additional \d+ connections? dropped$|WARNING: connection from |Unable to negotiate with |Server listening on |Received signal \d+; terminating\.$|Starting session:|Close session:|Banner exchange:|banner exchange:|Did not receive identification string|(?:error:\s+)?kex_exchange_identification:|(?:error:\s+)?Protocol major versions differ:\s+\d+ vs\.\s+\d+(?:\s+\[preauth\])?$|error: maximum authentication attempts exceeded for (?:invalid user )?.* from \S+ port \d+ ssh2(?:\s+\[preauth\])?$|error: send_error: write: (?:Connection reset by peer|Broken pipe)(?:\s+\[preauth\])?$|Timeout before authentication|pam_env\()') {
+    } else if match(msg, r'^(?:Connection from |Accepted key |Postponed publickey for |User child is on pid |Received disconnect from |Disconnected from |Disconnecting (?:authenticating|invalid) user .* \S+ port \d+:\s+Too many authentication failures(?:\s+\[preauth\])?$|Connection closed by (?:user \S+ |\S+ )?.*port \d+|Connection reset by |Closing connection to |Transferred: |srclimit_penalise:|drop connection #\d+ from |PerSourcePenalties logging rate-limited:\s+additional \d+ connections? dropped$|WARNING: connection from |Unable to negotiate with |Server listening on |Received signal \d+; terminating\.$|Received SIGHUP; restarting\.$|error: Bind to port 22 on (?:0\.0\.0\.0|::) failed: Address already in use\.$|error: Authentication key [A-Za-z0-9-]+ SHA256:[A-Za-z0-9+/=]{32,64} revoked by file /[A-Za-z0-9._/-]+$|error: connect_to [A-Za-z0-9._:-]+ port (?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]): failed\.$|Starting session:|Close session:|Banner exchange:|banner exchange:|Did not receive identification string|(?:error:\s+)?kex_exchange_identification:|(?:error:\s+)?Protocol major versions differ:\s+\d+ vs\.\s+\d+(?:\s+\[preauth\])?$|error: maximum authentication attempts exceeded for (?:invalid user )?.* from \S+ port \d+ ssh2(?:\s+\[preauth\])?$|error: PAM: Authentication failure for (?:illegal user )?\S+ from \S+$|pam_unix\(sshd:auth\):\s+(?:check pass;\s+user unknown|authentication failure;\s+logname=\S*\s+uid=\d+\s+euid=\d+\s+tty=ssh\s+ruser=\S*\s+rhost=\S+(?:\s+user=\S+)?)$|PAM \d+ more authentication failures?;\s+logname=\S*\s+uid=\d+\s+euid=\d+\s+tty=ssh\s+ruser=\S*\s+rhost=\S+(?:\s+user=\S+)?$|error: send_error: write: (?:Connection reset by peer|Broken pipe)(?:\s+\[preauth\])?$|(?:fatal:\s+)?userauth_pubkey:\s+(?:parse publickey packet:\s+[^\n]+|signature algorithm \S+ not in PubkeyAcceptedAlgorithms)\s+\[preauth\]$|Bad packet length \d+\.\s+\[preauth\]$|Corrupted MAC on input\.(?:\s+\[preauth\])?$|ssh_dispatch_run_fatal:\s+Connection from \S+ port \d+:\s+[^\n]+\s+\[preauth\]$|Timeout before authentication|pam_env\(|pam_systemd\(sshd:session\):\s+Failed to (?:create|release) session:\s+[^\n]+$)') {
       . = {
         "_auth_kind": "expected_drop",
         "_metric_source": source_label,
@@ -354,9 +354,12 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
             r'^(?:(?:TTY|TSID)=[^;\n]+\s+;\s+)*PWD=[^;\n]+\s+;\s+USER=(?P<target>[A-Za-z0-9._@-]{1,64})\s+;\s+(?:(?:GROUP|CHROOT|CWD|TSID|ENV)=[^;\n]+\s+;\s+)*COMMAND=(?P<exe>/[A-Za-z0-9._+/-]+)(?:\s|$)'
           )
           if cmd_err == null {
-            sudo_target = string!(cmd_m.target)
-            sudo_exe = string!(cmd_m.exe)
-            sudo_has_cmd = true
+            cand_exe = string!(cmd_m.exe)
+            if !match(cand_exe, r'(?i)/view/') {
+              sudo_target = string!(cmd_m.target)
+              sudo_exe = cand_exe
+              sudo_has_cmd = true
+            }
           }
         }
       }
