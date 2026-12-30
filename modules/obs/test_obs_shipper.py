@@ -3381,3 +3381,159 @@ def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
         "custGrace": 70,
     }, shipper_eval
     assert not sig_re.search("cfip supervisor: rotated exit pool successfully")
+
+
+def test_r5_followups_cgroup_systemd_unit_and_canary_budget(monkeypatch: Any) -> None:
+    """R5-2 / R5-3 / R5-4:
+    1. Structured cgroup non-NUL control byte (`0::/user.slice/s\\x07x`) sanitizes to `/user.slice/s?x`
+       through parse_proxy_structured.vrl -> finalize_conn.vrl, and canonical systemd `\\x20` escaped spaces
+       pass while `Bearer\\x20SECRET`, raw whitespace, and `\\x3f` reject.
+    2. parse_audit.vrl decodes systemd hex-escaped security delimiters on `systemd_unit` (`launch`/`pick`)
+       and allows canonical `Analysis\\x20Worker.scope` on `cgroup`/`systemd_unit`.
+    3. obs-canary.py bounds hung DNS via daemon-thread `_resolve_addrinfo()`, splits budget across 6+
+       blackholed addresses within one monotonic deadline (< 30s TimeoutStartSec), clamps
+       `OBS_CANARY_TIMEOUT_SECS` to `[0.05, 25.0]`, and preserves `OBS_HOST_FROM_HOSTNAME=1`.
+    """
+    import importlib.util
+    import io
+    import socket as socket_mod
+    import threading
+    import time
+
+    def _jconn(extra: dict[str, Any]) -> dict[str, Any]:
+        doc = {
+            "conn_log_v": 1,
+            "conn_id": "901",
+            "inbound": "tun-in",
+            "outbound": "region=us",
+            "dst_ip": "198.51.100.1",
+            "dst_port": 443,
+            **extra,
+        }
+        return {
+            "__REALTIME_TIMESTAMP": "1798614000000000",
+            "_BOOT_ID": "33333333444445558666777777777777",
+            "_SYSTEMD_UNIT": "sing-box-oix.service",
+            "SYSLOG_IDENTIFIER": "sing-box-conn",
+            "_TRANSPORT": "journal",
+            "message": json.dumps(doc),
+        }
+
+    # 1. R5-3 & R5-2 structured cgroup sanitization & systemd \x20
+    jc = _run_vrl(
+        "parse_proxy_structured.vrl",
+        [
+            _jconn({"cgroup": "0::/user.slice/s\x07x"}),
+            _jconn({"cgroup": r"0::/user.slice/Analysis\x20Worker.scope"}),
+            _jconn({"cgroup": r"0::/user.slice/Bearer\x20SECRET.scope"}),
+            _jconn({"cgroup": "0::/user.slice/Analysis Worker.scope"}),
+            _jconn({"cgroup": r"0::/user.slice/foo\x3fbar.scope"}),
+        ],
+    )
+    assert jc[0]["_proxy_kind"] == "structured_conn" and jc[0]["cgroup"] == "/user.slice/s?x" and jc[0]["partial"] is True
+    assert jc[1]["_proxy_kind"] == "structured_conn" and jc[1]["cgroup"] == r"/user.slice/Analysis\x20Worker.scope" and jc[1]["partial"] is False
+    for k in (2, 3, 4):
+        assert jc[k]["_proxy_kind"] == "structured_conn" and jc[k]["partial"] is True and "cgroup" not in jc[k], jc[k]
+
+    fc = _run_vrl(
+        "finalize_conn.vrl",
+        [
+            jc[0],
+            jc[1],
+            {**jc[1], "cgroup": r"/user.slice/Bearer\x20SECRET.scope"},
+            {**jc[1], "cgroup": "/user.slice/Analysis Worker.scope"},
+            {**jc[1], "cgroup": r"/user.slice/foo\x3fbar.scope"},
+        ],
+    )
+    assert fc[0]["cgroup"] == "/user.slice/s?x" and fc[0]["partial"] is True
+    assert fc[1]["cgroup"] == r"/user.slice/Analysis\x20Worker.scope" and fc[1]["partial"] is False
+    for k in (2, 3, 4):
+        assert fc[k]["partial"] is True and "cgroup" not in fc[k], fc[k]
+
+    # 2. R5-2 parse_audit.vrl sunit_norm hex escapes & cgroup \x20
+    bid = "33333333-4444-4555-8666-777777777777"
+    ats = "2026-12-30T07:00:00.123456789Z"
+    aud_cases = [
+        ("emit", {"schema_v": 1, "stream": "seat", "event_id": "v1:aaaaaaaaaaaaaaaaaaaaaa51", "_time": ats, "boot_id": bid, "session_id": "54ff8877", "event": "start", "pid": 1234, "cwd": "/home/u", "cgroup": r"/user.slice/Analysis\x20Worker.scope"}),
+        ("emit", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd51", "_time": ats, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "cgroup": r"/user.slice/Analysis\x20Worker.scope", "systemd_unit": r"Analysis\x20Worker.scope", "ancestors": []}),
+        ("emit", {"schema_v": 1, "stream": "pick", "event_id": "v1:ffffffffffffffffffffff51", "_time": ats, "boot_id": bid, "picked": "ucc-amber", "picker": "claude", "strategy": "round-robin", "pid": 77, "cwd": "/home/u", "cgroup": r"/user.slice/Analysis\x20Worker.scope", "systemd_unit": r"Analysis\x20Worker.scope", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "seat", "event_id": "v1:aaaaaaaaaaaaaaaaaaaaaa52", "_time": ats, "boot_id": bid, "session_id": "54ff8877", "event": "start", "pid": 1234, "cwd": "/home/u", "cgroup": r"/user.slice/Bearer\x20SECRET.scope"}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd52", "_time": ats, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "systemd_unit": r"token\x3dSECRET.scope", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd53", "_time": ats, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "systemd_unit": r"https\x3a\x2f\x2fevil.test.service", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd54", "_time": ats, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "systemd_unit": r"Bearer\x20SECRET.scope", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "pick", "event_id": "v1:ffffffffffffffffffffff52", "_time": ats, "boot_id": bid, "picked": "ucc-amber", "picker": "claude", "strategy": "round-robin", "pid": 77, "cwd": "/home/u", "systemd_unit": r"token\x3dSECRET.scope", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "pick", "event_id": "v1:ffffffffffffffffffffff53", "_time": ats, "boot_id": bid, "picked": "ucc-amber", "picker": "claude", "strategy": "round-robin", "pid": 77, "cwd": "/home/u", "systemd_unit": r"https\x3a\x2f\x2fevil.test.service", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "pick", "event_id": "v1:ffffffffffffffffffffff54", "_time": ats, "boot_id": bid, "picked": "ucc-amber", "picker": "claude", "strategy": "round-robin", "pid": 77, "cwd": "/home/u", "systemd_unit": "Analysis Worker.scope", "ancestors": []}),
+    ]
+    aud_out = _run_vrl("parse_audit.vrl", [{"message": json.dumps(d)} for _, d in aud_cases])
+    for i, ((exp, _), got) in enumerate(zip(aud_cases, aud_out, strict=True)):
+        assert got["_audit_kind"] == exp, f"aud_cases[{i}] expected {exp}, got {got}"
+
+    # 3. R5-4 obs-canary.py 25s budget + daemon-thread DNS + 6+ blackholed addresses + hostname preservation
+    spec = importlib.util.spec_from_file_location("obs_canary_r5", HERE / "obs-canary.py")
+    assert spec is not None and spec.loader is not None
+    canary = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(canary)
+    assert canary._MAX_PROBE_BUDGET_SECS == 25.0
+
+    # 3a. Hung DNS lookup bounded by deadline
+    gate = threading.Event()
+    try:
+        monkeypatch.setattr(
+            canary.socket,
+            "getaddrinfo",
+            lambda *a, **kw: (gate.wait(5.0), [])[1],
+        )
+        t0 = time.monotonic()
+        assert canary.dial_target("hung-dns.example.test", 443, timeout=0.15) is False
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        gate.set()
+
+    # 3b. 8 blackholed addresses split single deadline instead of 8 * timeout (> 30s)
+    addrs = [(socket_mod.AF_INET, socket_mod.SOCK_STREAM, 0, "", (f"198.51.100.{i + 1}", 443)) for i in range(8)]
+    seen_timeouts: list[float] = []
+
+    class _SlowSock:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self._t = 0.0
+
+        def settimeout(self, t: float) -> None:
+            self._t = t
+            seen_timeouts.append(t)
+
+        def connect(self, sa: Any) -> None:
+            time.sleep(min(self._t, 0.03))
+            raise TimeoutError("blackholed")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(canary, "_resolve_addrinfo", lambda *a, **kw: addrs)
+    monkeypatch.setattr(canary.socket, "socket", _SlowSock)
+    t1 = time.monotonic()
+    assert canary.dial_target("blackhole.example.test", 443, timeout=0.25) is False
+    elapsed = time.monotonic() - t1
+    assert elapsed < 1.0 and len(seen_timeouts) >= 2 and max(seen_timeouts) <= 0.25, (elapsed, seen_timeouts)
+
+    # 3c. main() clamps OBS_CANARY_TIMEOUT_SECS to _MAX_PROBE_BUDGET_SECS and emits dial_ok=false JSON
+    recorded: dict[str, Any] = {}
+
+    def _fake_dial(host: str, port: int, timeout: float = 5.0, **kw: Any) -> bool:
+        recorded["timeout"] = timeout
+        return False
+
+    monkeypatch.setattr(canary, "dial_target", _fake_dial)
+    monkeypatch.setenv("OBS_HOST_FROM_HOSTNAME", "1")
+    monkeypatch.setenv("OBS_CLASS", "cos")
+    monkeypatch.setenv("OBS_BOOT_ID", bid)
+    monkeypatch.setenv("OBS_CANARY_TARGET_HOST", "obs-canary.0xdao.app")
+    monkeypatch.setenv("OBS_CANARY_TARGET_PORT", "443")
+    monkeypatch.setenv("OBS_CANARY_TIMEOUT_SECS", "120")
+    buf = io.StringIO()
+    monkeypatch.setattr(canary.sys, "stdout", buf)
+    assert canary.main() == 0
+    assert recorded["timeout"] <= canary._MAX_PROBE_BUDGET_SECS
+    ev = json.loads(buf.getvalue().strip())
+    assert ev["stream"] == "canary" and ev["dial_ok"] is False and ev["host"] == canary.resolve_host()
+
