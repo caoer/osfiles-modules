@@ -95,18 +95,18 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
       "_metric_source": "internal:conn_finalize",
     }
   } else {
-    tag_url_re = r'(?i)(?:[/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
+    tag_url_re = r'(?i)(?:[/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
     # On structured events, control bytes in optional attribution fields were already sanitized to `?`
     # after URL-shape screening in parse_proxy_structured.vrl; keep screening `/#\`, schemes, and credentials here.
-    user_url_structured_re = r'(?i)(?:[/#\\]|(?:^|[\s?\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s?,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer(?:\s|\?)+\S|[^\s@?]+:[^\s@?]+@)'
-    pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
-    pp_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
-    pp_ctrl_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/)'
+    user_url_structured_re = r'(?i)(?:[/#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)(?:\s|\?)+\S|[^\s@?]+:[^\s@?]+@)'
+    pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
+    pp_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)(?:\s|\?)+\S|[^\s@?]+:[^\s@?]+@)'
+    pp_ctrl_bad_structured_re = r'(?i)(?:://|#|/view/|(?:\s|^)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)(?:\s|\?)+\S|[^\s@?]+:[^\s@?]+@)'
     pp_ext_re = r'(?i)\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$)'
     pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
     pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
-    cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
-    cg_bad_structured_re = r'(?i)(?:://|[#\s\\]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+    cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|[^\s@]+:[^\s@]+@)'
+    cg_bad_structured_re = r'(?i)(?:://|[#\s\\]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|[^\s@?]+:[^\s@?]+@)'
 
     inbound = string(.inbound) ?? ""
     outbound = string(.outbound) ?? ""

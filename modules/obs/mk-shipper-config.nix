@@ -97,7 +97,7 @@ let
   rawProxyUnitExpr = lib.concatMapStringsSep " || " (
     u: "._SYSTEMD_UNIT == ${builtins.toJSON u}"
   ) effectiveProxyUnits;
-  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[[^\n\]]*\]\s+)?(?:conn-log:|dns:\s|router:\s+found\s+process\s+path:)|\[\d+\s+[^\]]+\]\s+(?:inbound/|outbound/|endpoint/|connection:\s))|(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[[^\n\]]*\]\s+)?(?:outbound/(?:oix|urltest|selector)(?:\[|:|\s|$)|(?:router|connection):\s+outbound\s+not\s+found(?::|\s|$)|connection:\s+(?:open\s+(?:packet\s+)?connection\s+to\b|listen\s+packet\s+connection\b)))'';
+  structuredTextSignalRe = ''^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:(?:\[[^\]]*\]\s+)?(?:conn-log:|dns:\s|router:\s+found\s+process\s+path:)|\[[^\]]*\]\s+(?:inbound/|outbound/|endpoint/|connection:\s))|(?:ERROR|FATAL|PANIC)(?:\[\d+\])?\s+(?:\[[^\]]*\]\s+)?(?:(?:outbound|endpoint)/(?:oix|urltest|selector)(?:\[|:|\s|$)|(?:router|connection):\s+outbound\s+not\s+found(?::|\s|$)|connection:\s+(?:open\s+(?:packet\s+)?connection\s+to(?:\s|$)|listen\s+packet\s+connection(?:\s|$))))'';
   proxyUnitExpr =
     if cfg.proxyStructured then
       if (cfg.proxyMessageRegex or null) != null then
@@ -407,7 +407,7 @@ let
             rejected = ''._proxy_kind == "rejected"'';
             connlog_drop = ''._proxy_kind == "connlog_warn" && (int(.connlog_dropped_delta) ?? 0) > 0'';
             connlog_err = ''._proxy_kind == "connlog_warn" && (int(.connlog_write_error) ?? 0) > 0'';
-            dial_err_corr = ''._proxy_kind == "text_open" || ._proxy_kind == "structured_conn" || ._proxy_kind == "text_dial_error"'';
+            dial_err_corr = ''._proxy_kind == "text_open" || ._proxy_kind == "structured_conn" || ._proxy_kind == "text_dial_error" || (._proxy_kind == "rejected" && ._corr_dial_err == true)'';
           }
         else
           {
@@ -728,7 +728,7 @@ let
     request = {
       # Strict sequential HTTP delivery so ship_seq order holds at the store.
       concurrency = 1;
-      timeout_secs = 10;
+      timeout_secs = cfg.storeTimeoutSecs or 45;
       retry_initial_backoff_secs = 1;
       retry_max_duration_secs = 60;
     };

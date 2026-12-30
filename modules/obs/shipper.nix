@@ -310,6 +310,12 @@ in
       description = "Maximum seconds to wait before flushing a partial batch to the store.";
     };
 
+    storeTimeoutSecs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 45;
+      description = "HTTP request timeout in seconds for the obs-fleet-door sink (default 45s, above the door's 40s write budget).";
+    };
+
     compression = lib.mkOption {
       type = lib.types.enum [
         "zstd"

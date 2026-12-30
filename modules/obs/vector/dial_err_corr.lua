@@ -363,7 +363,7 @@ function process(event, emit)
     return
   end
 
-  if kind == "text_dial_error" then
+  if kind == "text_dial_error" or (kind == "rejected" and log._corr_dial_err == true) then
     if not has_cid then
       return
     end

@@ -61,16 +61,16 @@ if jerr != null || !is_object(doc) {
   # while allowing canonical systemd `\x[0-9a-f]{2}` escapes in `cgroup`/`systemd_unit`,
   # left-truncated `.../` paths on `cwd`/`script_path`, and valid spaced macOS `.app` /
   # `Library/Application Support/...` paths.
-  bad_id_re = r'(?i)(?:[\s\x00-\x1f\x7f/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|[^\s@]+:[^\s@]+@)'
-  bad_tag_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
-  bad_model_re = r'(?i)(?:://|[?#\\\x00-\x1f\x7f]|/view/|(?:^|[\s\[(\{,;:"\'=])(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|(?:^|[\s,:;(\[{"\'])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth|cookie|bearer)\s*[:=]|\bbearer\s+\S|[^\s@]+:[^\s@]+@)'
-  bad_cg_re = r'(?i)(?:://|[?#\s\\\x00-\x1f\x7f]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
-  bad_cwd_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
-  bad_exe_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-  bad_sp_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\.(?:py|sh|rb|pl|js|ts|mjs|cjs)\s+\S|\s[^\s/]+\.(?:csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+  bad_id_re = r'(?i)(?:[\s\x00-\x1f\x7f/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|[^\s@]+:[^\s@]+@)'
+  bad_tag_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
+  bad_model_re = r'(?i)(?:://|[?#\\\x00-\x1f\x7f]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
+  bad_cg_re = r'(?i)(?:://|[?#\s\\\x00-\x1f\x7f]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|[^\s@]+:[^\s@]+@)'
+  bad_cwd_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
+  bad_exe_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+  bad_sp_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@|\.(?:py|sh|rb|pl|js|ts|mjs|cjs)\s+\S|\s[^\s/]+\.(?:csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
   pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  sp_trunc_bin_arg_re = r'(?i)^/(?:sw/)?s?bin/[^\s/]+\s+\S'
   pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
-  dotdot_seg_re = r'(?:^|/)\.\.(?:/|$)'
 
   if !base_ok {
     . = {
@@ -103,7 +103,8 @@ if jerr != null || !is_object(doc) {
     has_cwd = exists(doc.cwd)
     cwd = if has_cwd && is_string(doc.cwd) { string!(doc.cwd) } else { "" }
     cwd_body = replace(cwd, r'^\.\.\.', "")
-    cwd_ok = !has_cwd || (is_string(doc.cwd) && (starts_with(cwd, "/") || starts_with(cwd, ".../")) && cwd != ".../" && cwd == strip_whitespace(cwd) && !match(cwd_body, dotdot_seg_re) && !match(cwd_body, bad_cwd_re))
+    cwd_norm = replace(cwd_body, r'/{2,}', "/")
+    cwd_ok = !has_cwd || (is_string(doc.cwd) && (starts_with(cwd, "/") || starts_with(cwd, ".../")) && cwd != ".../" && cwd == strip_whitespace(cwd) && !match(cwd_norm, pp_dot_seg_re) && !match(cwd_body, bad_cwd_re))
     ids_ok = !match(sid, bad_id_re) && prof_ok && launcher_ok && sb_ok && model_ok
     if sid == "" || !ev_ok || !pid_ok || !ids_ok || !cg_ok || !cwd_ok {
       . = { "_audit_kind": "rejected", "_metric_source": source_label }
@@ -139,7 +140,8 @@ if jerr != null || !is_object(doc) {
     pid_ok = exists(doc.pid) && is_integer(doc.pid) && int!(doc.pid) > 0
     cwd_raw = if exists(doc.cwd) && is_string(doc.cwd) { string!(doc.cwd) } else { "" }
     cwd_body = replace(cwd_raw, r'^\.\.\.', "")
-    cwd_ok = exists(doc.cwd) && is_string(doc.cwd) && (starts_with(cwd_raw, "/") || starts_with(cwd_raw, ".../")) && cwd_raw != ".../" && cwd_raw == strip_whitespace(cwd_raw) && !match(cwd_body, dotdot_seg_re) && !match(cwd_body, bad_cwd_re)
+    cwd_norm = replace(cwd_body, r'/{2,}', "/")
+    cwd_ok = exists(doc.cwd) && is_string(doc.cwd) && (starts_with(cwd_raw, "/") || starts_with(cwd_raw, ".../")) && cwd_raw != ".../" && cwd_raw == strip_whitespace(cwd_raw) && !match(cwd_norm, pp_dot_seg_re) && !match(cwd_body, bad_cwd_re)
     cwd = if cwd_ok { cwd_raw } else { "" }
     has_cg = exists(doc.cgroup)
     cg = if has_cg && is_string(doc.cgroup) { string!(doc.cgroup) } else { "" }
@@ -154,7 +156,7 @@ if jerr != null || !is_object(doc) {
         } else {
           ex = string!(item.exe)
           ex_nodel = replace(replace(ex, r' \(deleted\)$', ""), r'/{2,}', "/")
-          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) || match(ex_nodel, pp_dot_seg_re) || match(ex_nodel, dotdot_seg_re) {
+          if !starts_with(ex, "/") || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) || match(ex_nodel, pp_dot_seg_re) {
             anc_ok = false
           } else {
             clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
@@ -166,7 +168,7 @@ if jerr != null || !is_object(doc) {
     sp = if has_sp && is_string(doc.script_path) { string!(doc.script_path) } else { "" }
     sp_body = replace(sp, r'^\.\.\.', "")
     sp_norm = replace(sp_body, r'/{2,}', "/")
-    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_norm, dotdot_seg_re) && !match(sp_norm, pp_dot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_norm, pp_bin_arg_re))
+    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_norm != "/" && sp == strip_whitespace(sp) && !match(sp_norm, pp_dot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_norm, pp_bin_arg_re) && !(starts_with(sp, ".../") && match(sp_norm, sp_trunc_bin_arg_re)))
     has_sunit = exists(doc.systemd_unit)
     sunit = if has_sunit && is_string(doc.systemd_unit) { string!(doc.systemd_unit) } else { "" }
     sunit_norm = replace(sunit, r'\\x[0-9a-f]{2}', "_")
@@ -250,7 +252,8 @@ if jerr != null || !is_object(doc) {
     pid_ok = exists(doc.pid) && is_integer(doc.pid) && int!(doc.pid) > 0
     cwd_raw = if exists(doc.cwd) && is_string(doc.cwd) { string!(doc.cwd) } else { "" }
     cwd_body = replace(cwd_raw, r'^\.\.\.', "")
-    cwd_ok = exists(doc.cwd) && is_string(doc.cwd) && (starts_with(cwd_raw, "/") || starts_with(cwd_raw, ".../")) && cwd_raw != ".../" && cwd_raw == strip_whitespace(cwd_raw) && !match(cwd_body, dotdot_seg_re) && !match(cwd_body, bad_cwd_re)
+    cwd_norm = replace(cwd_body, r'/{2,}', "/")
+    cwd_ok = exists(doc.cwd) && is_string(doc.cwd) && (starts_with(cwd_raw, "/") || starts_with(cwd_raw, ".../")) && cwd_raw != ".../" && cwd_raw == strip_whitespace(cwd_raw) && !match(cwd_norm, pp_dot_seg_re) && !match(cwd_body, bad_cwd_re)
     cwd = if cwd_ok { cwd_raw } else { "" }
     has_cg = exists(doc.cgroup)
     cg = if has_cg && is_string(doc.cgroup) { string!(doc.cgroup) } else { "" }
@@ -265,7 +268,7 @@ if jerr != null || !is_object(doc) {
         } else {
           ex = string!(item.exe)
           ex_nodel = replace(replace(ex, r' \(deleted\)$', ""), r'/{2,}', "/")
-          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) || match(ex_nodel, pp_dot_seg_re) || match(ex_nodel, dotdot_seg_re) {
+          if !starts_with(ex, "/") || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) || match(ex_nodel, pp_dot_seg_re) {
             anc_ok = false
           } else {
             clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
@@ -277,7 +280,7 @@ if jerr != null || !is_object(doc) {
     sp = if has_sp && is_string(doc.script_path) { string!(doc.script_path) } else { "" }
     sp_body = replace(sp, r'^\.\.\.', "")
     sp_norm = replace(sp_body, r'/{2,}', "/")
-    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_norm, dotdot_seg_re) && !match(sp_norm, pp_dot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_norm, pp_bin_arg_re))
+    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_norm != "/" && sp == strip_whitespace(sp) && !match(sp_norm, pp_dot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_norm, pp_bin_arg_re) && !(starts_with(sp, ".../") && match(sp_norm, sp_trunc_bin_arg_re)))
     has_lmodel = exists(doc.launch_model)
     lmodel = if has_lmodel && is_string(doc.launch_model) { string!(doc.launch_model) } else { "" }
     lmodel_ok = !has_lmodel || (is_string(doc.launch_model) && lmodel != "" && lmodel == strip_whitespace(lmodel) && !match(lmodel, bad_model_re))

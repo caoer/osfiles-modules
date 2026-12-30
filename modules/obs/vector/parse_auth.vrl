@@ -43,8 +43,14 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
     "_metric_source": source_label,
   }
 } else {
-  ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
-  time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
+  ts_val, ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
+  if ts_err != null {
+    . = {
+      "_auth_kind": "rejected",
+      "_metric_source": source_label,
+    }
+  } else {
+    time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
   canonical = "v1|auth|" + host_cfg + "|" + boot_id + "|" + rt_us_str + "|" + mono_us_str
   event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
 
@@ -508,5 +514,6 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       "_auth_kind": "rejected",
       "_metric_source": source_label,
     }
+  }
   }
 }
