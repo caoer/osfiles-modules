@@ -339,8 +339,8 @@ in
 
     gracefulShutdownLimitSecs = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 30;
-      description = "Graceful shutdown limit passed to Vector.";
+      default = cfg.storeTimeoutSecs + 10;
+      description = "Graceful shutdown limit passed to Vector (defaults above storeTimeoutSecs so an in-flight door POST can finish cleanly).";
     };
 
     retentionPeriodSec = lib.mkOption {
@@ -469,6 +469,7 @@ in
             Type = "oneshot";
             DynamicUser = true;
             SyslogIdentifier = "obs-canary";
+            TimeoutStartSec = "30s";
             ExecStart = "${built.obsCanary}/bin/obs-canary";
             Environment = [
               (if cfg.hostFromHostname then "OBS_HOST_FROM_HOSTNAME=1" else "OBS_HOST=${cfg.host}")

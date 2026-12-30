@@ -129,13 +129,13 @@ if !is_kfw_prefix {
       }
     }
 
-    if !valid_src || !valid_dst || proto == "" || guest == "" || dpt_bad {
+    ts_val, ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
+    if !valid_src || !valid_dst || proto == "" || guest == "" || dpt_bad || ts_err != null {
       . = {
         "_kfw_kind": "rejected",
         "_metric_source": source_label,
       }
     } else {
-      ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
       time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
       canonical = "v1|kfw|" + host_cfg + "|" + boot_id + "|" + rt_us_str + "|" + mono_us_str
       event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)

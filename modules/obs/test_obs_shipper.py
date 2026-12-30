@@ -1145,7 +1145,7 @@ def test_parse_proxy_d6ed7c1e2_oix_catalog_and_structured_r3_a1() -> None:
                 "sing-box-entry.service",
                 64,
             ),
-            "ignore",
+            "rejected",
         ),
         (
             "neg_struct_dns_numeric_hyphen_tld",
@@ -2490,6 +2490,12 @@ def test_dial_err_corr_state_machine_and_restart_isolation(tmp_path: Path) -> No
         {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "8", "_ts_s": t0 + 1030, "tag": "early-exp-to"},
         # 7. Post-startup-grace unbacked countable structured_conn (no text_open ever arrives) -> stays in early_conns, emits nothing
         {"_proxy_kind": "structured_conn", "_metric_source": "journald:u1", "_inv_id": "inv2", "conn_id": "4", "_ts_s": t0 + 1020, "tag": "unbacked-postgrace-sc"},
+        # 8. R4-10: rejected + _corr_dial_err=true settles backed text_open without emitting on unbacked or plain rejected
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "8", "_ts_s": t0 + 1021, "tag": "corr-rej-open"},
+        {"_proxy_kind": "rejected", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "8", "_ts_s": t0 + 1022, "_corr_dial_err": True, "tag": "corr-rej-backed"},
+        {"_proxy_kind": "rejected", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "99", "_ts_s": t0 + 1023, "_corr_dial_err": True, "tag": "corr-rej-unbacked"},
+        {"_proxy_kind": "text_open", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "9", "_ts_s": t0 + 1024, "tag": "plain-rej-open"},
+        {"_proxy_kind": "rejected", "_metric_source": "journald:u2", "_inv_id": "invA", "conn_id": "9", "_ts_s": t0 + 1025, "tag": "plain-rej-ignored"},
         # Sentinel event at the end so we know Vector finished processing all prior events
         {"_proxy_kind": "text_open", "_metric_source": "journald:u1", "_ts_s": t0 + 1035, "tag": "sentinel-end"},
     ]
@@ -2547,6 +2553,9 @@ def test_dial_err_corr_state_machine_and_restart_isolation(tmp_path: Path) -> No
         ("early-to", "text_open"),
         ("early-to", "native_open"),
         ("early-exp-to", "text_open"),
+        ("corr-rej-open", "text_open"),
+        ("corr-rej-backed", "text_dial_error"),
+        ("plain-rej-open", "text_open"),
         ("sentinel-end", "text_open"),
     ], f"unexpected dial_err_corr transitions: {emitted}"
 
@@ -2874,8 +2883,32 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
         "ERROR[377942] [1042 1s] connection: open packet connection to 192.0.2.1:53 using outbound/oix[n1]: dial udp 192.0.2.1:53: i/o timeout",
         "ERROR[377943] [1043 1s] connection: open connection to example.com:443 using outbound/oix[n1]: dial tcp: lookup example.com: no such host",
         "ERROR[377944] [1044 1ms] router: outbound not found: " + ("a" * 128),
+        "ERROR[377945] [1045 1s] dns: lookup failed for auth.anthropic.com: i/o timeout",
+        "ERROR[377946] [1046 1s] dns: lookup failed for token.actions.githubusercontent.com: context deadline exceeded",
+        "ERROR[377947] [1047 1s] router: lookup oauth.googleapis.com: no such host",
+        "ERROR[377948] [1048 1s] connection: open connection to auth.openai.com:443 using outbound/oix[hk-auth-01]: node hk-auth-01: snell reply: snell: server error 2: request denied",
+        "ERROR[377949] [1049 1s] connection: open connection to auth.anthropic.com:443 using outbound/oix[n1]: dial tcp: lookup auth.anthropic.com on 127.0.0.53:53: no such host",
+        "ERROR[377950] [1050 1s] outbound/oix[🇭🇰 香港 Basic 1]: node 🇭🇰 香港 Basic 1: snell reply: snell: server error 2: request denied",
+        "ERROR[377951] [1051 1s] outbound/urltest[grp]: node hk-token-01: tcp: dial tcp: lookup node1.example.com on [::1]:53: i/o timeout",
+        "ERROR[377952] [1052 1s] connection: open connection to 192.0.2.1:443 using outbound/selector[auto]: read tcp 192.0.2.2:54321->192.0.2.1:443: read: connection reset by peer",
+        "ERROR[377953] [1053 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[cfip]: write tcp 192.0.2.2:54321->192.0.2.1:443: write: broken pipe",
+        "ERROR[377954] [1054 1s] connection: open connection to 192.0.2.1:443 using outbound/selector[auto]: connection reset by peer",
+        'ERROR[377955] [1055 1s] inbound/mixed[mixed-in]: process connection from 192.0.2.1:12345: Post "https://1.1.1.1/dns-query": i/o timeout',
+        'ERROR[377956] [1056 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: Post "https://1.1.1.1/dns-query": i/o timeout',
     ]
-    all_reduced_neg = negatives + reduced_only_negatives
+    all_reduced_neg = negatives + reduced_only_negatives + [
+        "ERROR[553] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: outbound not found",
+        "ERROR[554] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: remote error: tls: handshake failure",
+        'ERROR[555] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: E: Get "https://1.1.1.1/dns-query": OF',
+        'ERROR[556] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: Post "https://[abcd]/dns-query": i/o timeout',
+        'ERROR[557] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: Get "https://../resolve": EOF',
+        "ERROR[558] [10 1s] outbound/urltest[grp]: node x509:bad: snell reply: snell: server error 2: request denied",
+        "ERROR[559] [10 1s] conn-log: conn_log queue overflow (dropped_delta=9999999999999999999999999999, dropped=15, write_errors=0)",
+        "WARN[560] [10 1s] inbound/shadowtls[st]: client hello verify failed: token=SECRET",
+        "INFO[561] [10 1s] inbound/mixed[m1]: connection closed: token=SECRET",
+        "ERROR[562] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: dial tcp: lookup invalid.invalid: no such host",
+        "ERROR[563] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: tls: server rejected ECH",
+    ]
     out = _run_parse_proxy_vrl(_mk_rows(all_reduced_pos + all_reduced_neg))
     assert len(out) == len(all_reduced_pos) + len(all_reduced_neg)
     for i, m in enumerate(all_reduced_pos):
@@ -2901,12 +2934,12 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
             f"structured negative[{j}] MUST reject: {m!r} -> {s_out[idx]}"
         )
         extra_keys = set(s_out[idx]) - {"_proxy_kind", "_metric_source"}
-        assert not extra_keys or (
-            s_out[idx].get("_corr_dial_err") is True
-            and extra_keys <= {"_corr_dial_err", "conn_id", "_inv_id", "_ts_s"}
-        ), f"unexpected keys on structured negative[{j}]: {s_out[idx]}"
+        if m.startswith(("ERROR[51] ", "ERROR[520] ", "ERROR[521] ", "ERROR[522] ", "ERROR[523] ", "ERROR[524] ", "ERROR[525] ")):
+            assert s_out[idx].get("_corr_dial_err") is True and s_out[idx].get("conn_id") == "10" and "_ts_s" in s_out[idx], s_out[idx]
+        else:
+            assert not extra_keys, f"unexpected keys on structured negative[{j}]: {s_out[idx]}"
 
-    # Structured text-channel dial-error, ANSI+ctrl, and benign `=` parity checks
+    # Structured text-channel dial-error, ANSI+ctrl, benign `=`, and R4 single-fault parity checks
     struct_extra = [
         ("text_dial_error", "ERROR[377910] [1017 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied"),
         ("text_dial_error", "ERROR[377911] [1018 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: node n1: tls: handshake: context deadline exceeded"),
@@ -2918,24 +2951,34 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
         ("rejected", "INFO [4 1s] dns: exchanged A example.com. 60 IN A 192.0.2.1\n"),
         ("rejected", "\x1b[31mERROR\x1b[0m[1] conn-log: conn_log open failed (dropped_delta=0, dropped=0, write_errors=1)\n"),
         ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: remote error: tls: bad certificate"),
-        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: remote error: tls: bad certificate\n"),
-        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: remote error: tls: bad certificate\x00"),
-        ("rejected", "2026-02-31 12:00:00 ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: token=SECRET"),
-        ("rejected", "ERROR [4 bad] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: x509: certificate signed by unknown authority"),
+        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: i/o timeout\n"),
+        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: i/o timeout\x00"),
+        ("rejected", "2026-02-31 12:00:00 ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: i/o timeout"),
+        ("rejected", "ERROR [4 bad] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: i/o timeout"),
         ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[token=SECRET]: i/o timeout"),
         ("rejected", "ERROR [4 1s] connection: listen packet connection using outbound/direct[token=SECRET]: i/o timeout"),
-        ("rejected", "FATAL[47]\tconnection: open connection to 192.0.2.1:443 using outbound/direct[direct]: x509: bad"),
-        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: outbound not found: psk=SECRET\n"),
+        ("rejected", "FATAL[47] [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: i/o timeout"),
+        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]:x509: certificate signed by unknown authority"),
+        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:99999 using outbound/direct[direct]: i/o timeout"),
+        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]:  i/o timeout"),
+        ("rejected", "ERROR [4 1s] connection: listen packet connection using outbound/direct[direct]: x509: certificate signed by unknown authority"),
+        ("rejected", "ERROR [4 1s] connection: open connection to 192.0.2.1:443 using outbound/direct[direct]: " + ("x" * 4100)),
         ("rejected", "FATAL[47] [28\n1s] outbound/oix[node-a]: node node-a: snell reply: snell: server error 2: request denied"),
         ("rejected", "FATAL[47] [28\n1s] conn-log: conn_log open failed (dropped_delta=0, dropped=0, write_errors=1)"),
         ("rejected", "INFO[1] [10\n1s] router: found process path: /usr/bin/curl --secret, user: root"),
+        ("rejected", "\x1b[36m2026-01-01 12:00:00\x1b[0m\t\x1b[31mFATAL\x1b[0m [4 1s] outbound/oix[n1]: panic"),
+        ("rejected", "INFO [4 bad] dns: exchanged A example.org. 60 IN A 192.0.2.1"),
+        ("rejected", "ERROR [4 bad] conn-log: conn_log queue overflow (dropped_delta=10, dropped=15, write_errors=0)"),
+        ("rejected", "ERROR[1] [10 1s] outbound/urltest[grp]: node x509:bad: snell reply: snell: server error 2: request denied"),
         ("rejected", "ERROR[543] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: custom non-network failure"),
         ("rejected", "ERROR[544] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/selector[oix-sel]: catalog fetch failed"),
         ("rejected", "ERROR[545] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: SNELL: server error 3: unknown"),
         ("rejected", "ERROR[551] connection: listen packet connection using outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied"),
         ("text_dial_error", "ERROR[377940] [1040 1s] connection: open connection to example.com:443 using outbound/urltest[grp]: node n1: tls: handshake: write tcp 192.0.2.2:54540->192.0.2.1:443: write: connection timed out"),
         ("text_dial_error", "ERROR[377942] [1042 1s] connection: open packet connection to 192.0.2.1:53 using outbound/oix[n1]: dial udp 192.0.2.1:53: i/o timeout"),
-        ("text_dial_error", "ERROR[377943] [1043 1s] connection: open connection to example.com:443 using outbound/oix[n1]: dial tcp: lookup example.com: no such host"),
+        ("text_dial_error", "ERROR[377943] [1043 1s] connection: open connection to auth.anthropic.com:443 using outbound/oix[hk-auth-01]: dial tcp: lookup auth.anthropic.com on 127.0.0.53:53: no such host"),
+        ("text_dial_error", "ERROR[377952] [1052 1s] connection: open connection to 192.0.2.1:443 using outbound/selector[auto]: read tcp 192.0.2.2:54321->192.0.2.1:443: read: connection reset by peer"),
+        ("text_open", "INFO [4 1s] outbound/oix[🇭🇰 香港 Basic 1]: outbound connection to 192.0.2.1:443"),
         ("rejected", "\x1b[32mINFO\x1b[0m [\x1b[38;5;227m4\x1b[0m \x00SECRET] outbound/direct[region=us]: outbound connection to 192.0.2.1:443"),
         ("rejected", "\x1b[32mINFO\x1b[0m [\x1b[38;5;227m4\x1b[0m \x00SECRET] dns: exchanged A example.com. 60 IN A 192.0.2.1"),
         ("rejected", "2026-01-01 99:99:99 INFO [4 1s] outbound/direct[direct]: outbound connection to 192.0.2.1:443"),
@@ -2946,7 +2989,12 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
     assert len(se_out) == len(struct_extra)
     for (exp_kind, m), got in zip(struct_extra, se_out, strict=True):
         assert got["_proxy_kind"] == exp_kind, f"structured extra failed: {m!r} expected {exp_kind}, got {got}"
-    assert se_out[9].get("_corr_dial_err") is True and se_out[9].get("conn_id") == "4", se_out[9]
+    for idx_corr in (9, 10, 19, 20, 21):
+        assert (
+            se_out[idx_corr].get("_corr_dial_err") is True
+            and se_out[idx_corr].get("conn_id") == "4"
+            and isinstance(se_out[idx_corr].get("_ts_s"), int)
+        ), (idx_corr, se_out[idx_corr])
 
     # JSON path & finalize_conn.vrl symmetric tag/user credential & scheme checks
     def _jconn(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -2981,6 +3029,10 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
             _jconn({"outbound": "secret_key=MYSECRET"}),
             _jconn({"os_user": "foo\x07https:evil", "inbound_user": "foo\x07token=SECRET", "process_path": "/opt/app/runner token=MYSECRET", "cgroup": "/system.slice/token=MYSECRET.scope"}),
             _jconn({"os_user": "u=1&password=SECRET", "inbound_user": "a=psk=SECRET"}),
+            _jconn({"outbound": "🇭🇰 香港 Basic 1", "process_path": "/Applications/Basic Calculator.app/Contents/MacOS/Basic Calculator", "cgroup": "/foo:bar/user@1000.service"}),
+            _jconn({"cgroup": "/system.slice/token\x07=sk-ant-api03-REALKEY.scope", "inbound_user": "alice:sec\tret@host", "process_path": "/home/u/.local/share/ucc/profiles/victim/../../tmp/evil"}),
+            _jconn({"cgroup": r"/system.slice/token\x3dsk-ant-api03-REALKEY.scope"}),
+            _jconn({"cgroup": "/system.slice/Bearer\x07sk-ant-api03-REALKEY.scope"}),
         ]
     )
     assert jc_out[0]["_proxy_kind"] == "structured_conn" and jc_out[0]["outbound"] == "region=us"
@@ -2990,6 +3042,10 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
     assert "os_user" not in jc_out[9] and "inbound_user" not in jc_out[9] and "process_path" not in jc_out[9] and "cgroup" not in jc_out[9]
     assert jc_out[10]["_proxy_kind"] == "structured_conn" and jc_out[10]["partial"] is True
     assert "os_user" not in jc_out[10] and "inbound_user" not in jc_out[10]
+    assert jc_out[11]["_proxy_kind"] == "structured_conn" and jc_out[11]["partial"] is False and jc_out[11]["outbound"] == "🇭🇰 香港 Basic 1" and jc_out[11]["cgroup"] == "/foo:bar/user@1000.service"
+    assert jc_out[12]["_proxy_kind"] == "structured_conn" and jc_out[12]["partial"] is True and "cgroup" not in jc_out[12] and "inbound_user" not in jc_out[12] and "process_path" not in jc_out[12] and "profile" not in jc_out[12]
+    assert jc_out[13]["_proxy_kind"] == "structured_conn" and jc_out[13]["partial"] is True and "cgroup" not in jc_out[13]
+    assert jc_out[14]["_proxy_kind"] == "structured_conn" and jc_out[14]["partial"] is True and "cgroup" not in jc_out[14]
 
     fc_out = _run_vrl(
         "finalize_conn.vrl",
@@ -3000,6 +3056,9 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
             {**jc_out[0], "inbound_user": "Bearer?TEST"},
             {**jc_out[0], "outbound": "region=us&token=SECRET"},
             {**jc_out[0], "os_user": "u=1&password=SECRET", "process_path": "/opt/app/runner token=MYSECRET", "cgroup": "/system.slice/token=MYSECRET.scope"},
+            {**jc_out[0], "os_user": "token?=SECRET", "inbound_user": "alice:sec?ret@host", "cgroup": "/system.slice/token?=SECRET.scope"},
+            {**jc_out[0], "cgroup": r"/system.slice/token\x3dSECRET.scope"},
+            {**jc_out[0], "outbound": "🇭🇰 香港 Basic 1", "process_path": "/Applications/Basic Calculator.app/Contents/MacOS/Basic Calculator"},
         ],
     )
     assert fc_out[0]["outbound"] == "region=us" and fc_out[0]["partial"] is False
@@ -3008,6 +3067,9 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
     assert fc_out[3]["partial"] is True and "inbound_user" not in fc_out[3]
     assert fc_out[4].get("_conn_rejected") is True
     assert fc_out[5]["partial"] is True and "os_user" not in fc_out[5] and "process_path" not in fc_out[5] and "cgroup" not in fc_out[5]
+    assert fc_out[6]["partial"] is True and "os_user" not in fc_out[6] and "inbound_user" not in fc_out[6] and "cgroup" not in fc_out[6]
+    assert fc_out[7]["partial"] is True and "cgroup" not in fc_out[7]
+    assert fc_out[8]["outbound"] == "🇭🇰 香港 Basic 1" and fc_out[8]["partial"] is False and fc_out[8]["process_path"].endswith("Basic Calculator")
 
 
 def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
@@ -3099,6 +3161,14 @@ def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
         ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd11", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "ancestors": [], "script_path": "//"}),
         ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd12", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u token=SECRET", "ancestors": []}),
         ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd13", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u/.. arg", "ancestors": []}),
+        # R4-1 (P0): Linux bare /proc/<pid>/comm fallback ancestors (`systemd`, `sshd-session`, `unknown`) & clean `.../sw/bin/bash`
+        ("emit", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd14", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "/Users/zt/Documents/Basic Notes", "cgroup": "/foo:bar/user@1000.service", "ancestors": [{"pid": 1, "exe": "systemd"}, {"pid": 120, "exe": "sshd-session"}, {"pid": 300, "exe": ".../sw/bin/bash"}]}),
+        ("emit", {"schema_v": 1, "stream": "pick", "event_id": "v1:ffffffffffffffffffffff02", "_time": base_ts, "boot_id": bid, "picked": "ucc-amber", "picker": "claude", "strategy": "round-robin", "pid": 77, "ancestors": [{"pid": 1, "exe": "systemd"}, {"pid": 99, "exe": "unknown"}], "cwd": "/home/u", "launch_model": "Gemini Basic 2.5"}),
+        ("emit", {"schema_v": 1, "stream": "binding", "event_id": "v1:111111111111111111111103", "_time": base_ts, "boot_id": bid, "profile": "ucc-amber", "account": "alice@example.com", "account_provider": "anthropic", "exit_tag": "🇭🇰 香港 Basic 1", "reason": "change"}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd15", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "ancestors": [], "script_path": ".../local/bin/curl SECRET_ARG"}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd16", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "...///", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd17", "_time": base_ts, "profile": "secretKey=MYKEY", "pid": 42, "cwd": "/home/u", "ancestors": []}),
+        ("rejected", {"schema_v": 1, "stream": "launch", "event_id": "v1:dddddddddddddddddddddd18", "_time": base_ts, "profile": "ucc-amber", "pid": 42, "cwd": "/home/u", "cgroup": r"/system.slice/token\x3dSECRET.scope", "ancestors": []}),
     ]
     a_out = _run_vrl("parse_audit.vrl", [{"message": json.dumps(d)} for _, d in audit_cases])
     assert len(a_out) == len(audit_cases)
@@ -3159,6 +3229,22 @@ def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
                 "_EXE": "/usr/sbin/sshd",
                 "message": "Received SIGHUP; restarting.",
             },
+            {
+                "__REALTIME_TIMESTAMP": "1798614005000000",
+                "__MONOTONIC_TIMESTAMP": "1240",
+                "_BOOT_ID": "33333333444445558666777777777777",
+                "SYSLOG_IDENTIFIER": "sshd",
+                "_EXE": "/usr/sbin/sshd",
+                "message": "Accepted publickey for alex from 192.0.2.1 port 65536 ssh2",
+            },
+            {
+                "__REALTIME_TIMESTAMP": "1798614006000000",
+                "__MONOTONIC_TIMESTAMP": "bad",
+                "_BOOT_ID": "33333333444445558666777777777777",
+                "SYSLOG_IDENTIFIER": "sshd",
+                "_EXE": "/usr/sbin/sshd",
+                "message": "Accepted publickey for alex from 192.0.2.1 port 22 ssh2",
+            },
         ],
     )
     assert auth_out[0]["_auth_kind"] == "emit" and auth_out[0]["executable"] == "ambiguous" and "/view/" not in auth_out[0]["_msg"], auth_out[0]
@@ -3167,6 +3253,35 @@ def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
     assert auth_out[3]["_auth_kind"] == "expected_drop", auth_out[3]
     assert auth_out[4]["_auth_kind"] == "rejected", auth_out[4]
     assert auth_out[5]["_auth_kind"] == "rejected", auth_out[5]
+    assert auth_out[6]["_auth_kind"] == "rejected", auth_out[6]
+    assert auth_out[7]["_auth_kind"] == "rejected", auth_out[7]
+
+    # R4-6: parse_kfw & parse_guest reject i64::MAX __REALTIME_TIMESTAMP cleanly
+    kfw_out = _run_vrl(
+        "parse_kfw.vrl",
+        [
+            {
+                "__REALTIME_TIMESTAMP": "9223372036854775807",
+                "__MONOTONIC_TIMESTAMP": "1234",
+                "_BOOT_ID": "33333333444445558666777777777777",
+                "message": "no-direct-anthropic vm1: IN=tap1 OUT=eth0 SRC=192.0.2.2 DST=192.0.2.1 PROTO=TCP DPT=443",
+            }
+        ],
+    )
+    assert kfw_out[0]["_kfw_kind"] == "rejected", kfw_out[0]
+    guest_out = _run_vrl(
+        "parse_guest.vrl",
+        [
+            {
+                "__REALTIME_TIMESTAMP": "9223372036854775807",
+                "__MONOTONIC_TIMESTAMP": "1234",
+                "_BOOT_ID": "33333333444445558666777777777777",
+                "UNIT": "microvm@vm1.service",
+                "message": "Started microvm@vm1.service.",
+            }
+        ],
+    )
+    assert guest_out[0]["_guest_kind"] == "rejected", guest_out[0]
 
     # parse_canary.vrl contract § 1 / § 2.4 / § 4.14 parity (incl. R3-12 cred checks)
     canary_base = {
@@ -3216,4 +3331,53 @@ def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
         "ERROR[50] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: node n1: x509: bad",
     ):
         assert sig_re.search(line), f"structuredTextSignalRe missed: {line!r}"
+    # R4-8 / R4-10 / R4-16: evaluate shipper.nix options via _nix_eval_json
+    shipper_eval = _nix_eval_json(
+        f"""
+        let
+          pkgs = import <nixpkgs> {{}};
+          lib = pkgs.lib;
+          eval = extra: (lib.evalModules {{
+            modules = [
+              ({{ ... }}: {{
+                options.assertions = lib.mkOption {{ type = lib.types.listOf lib.types.attrs; default = []; }};
+                options.users = lib.mkOption {{ type = lib.types.attrsOf lib.types.anything; default = {{}}; }};
+                options.systemd = lib.mkOption {{ type = lib.types.attrsOf lib.types.anything; default = {{}}; }};
+                options.environment = lib.mkOption {{ type = lib.types.attrsOf lib.types.anything; default = {{}}; }};
+                options.security.sudo.package = lib.mkOption {{ type = lib.types.package; default = pkgs.sudo; }};
+                config._module.args = {{ inherit pkgs; }};
+              }})
+              {HERE / "shipper.nix"}
+              ({{
+                osf.obs.shipper = {{
+                  enable = true;
+                  host = "cos-stex-proxy";
+                  class = "cos";
+                  storeUrl = "https://fleet-logs.0xdao.app/insert/jsonline";
+                  enableProxy = true;
+                  proxyUnit = "sing-box-oix";
+                }} // extra;
+              }})
+            ];
+          }}).config;
+          d = eval {{}};
+          c = eval {{ storeTimeoutSecs = 60; }};
+        in {{
+          defTimeout = d.osf.obs.shipper.storeTimeoutSecs;
+          defGrace = d.osf.obs.shipper.gracefulShutdownLimitSecs;
+          defStop = d.systemd.services.vector.serviceConfig.TimeoutStopSec;
+          canaryStart = d.systemd.services.obs-canary.serviceConfig.TimeoutStartSec;
+          custTimeout = c.osf.obs.shipper.storeTimeoutSecs;
+          custGrace = c.osf.obs.shipper.gracefulShutdownLimitSecs;
+        }}
+        """
+    )
+    assert shipper_eval == {
+        "defTimeout": 45,
+        "defGrace": 55,
+        "defStop": 70,
+        "canaryStart": "30s",
+        "custTimeout": 60,
+        "custGrace": 70,
+    }, shipper_eval
     assert not sig_re.search("cfip supervisor: rotated exit pool successfully")

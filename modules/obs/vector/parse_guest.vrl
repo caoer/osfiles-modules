@@ -125,7 +125,13 @@ if guest == "" {
         "_metric_source": source_label,
       }
     } else {
-      ts_val = from_unix_timestamp!(rt_us, unit: "microseconds")
+      ts_val, ts_err = from_unix_timestamp(rt_us, unit: "microseconds")
+      if ts_err != null {
+        . = {
+          "_guest_kind": "rejected",
+          "_metric_source": source_label,
+        }
+      } else {
       time_utc = format_timestamp!(ts_val, format: "%Y-%m-%dT%H:%M:%S%.6fZ")
       canonical = "v1|guest|" + host_cfg + "|" + boot_id + "|" + rt_us_str + "|" + mono_us_str
       event_id = "v1:" + slice!(sha2(canonical, variant: "SHA-256"), 0, 24)
@@ -176,6 +182,7 @@ if guest == "" {
         ev.exit_code = exit_code
       }
       . = ev
+      }
     }
   }
 }

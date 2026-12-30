@@ -90,13 +90,14 @@ inv_id = if raw_inv != "" { raw_inv } else if raw_pid != "" { boot_id + ":pid:" 
 
 fqdn_re = r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]|[a-z][a-z0-9-]*[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z]|[a-z0-9][a-z0-9-]*[a-z][a-z0-9-]*[a-z0-9])$'
 single_label_re = r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
-tag_url_re = r'(?i)(?:[/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
-tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@)'
-cred_only_re = r'(?i)(?:(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)bearer\s+\S|(?-u:\b)(?:basic|digest)\s+[a-z0-9+/=._-]{8,}|[^\s@]+:[^\s@]+@)'
+tag_url_re = r'(?i)(?:[/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|auth(?:orization)?|cookies?|bearer|cred(?:entials?)?)(?:[_.-][a-z0-9_.-]*|[0-9]+)?\s*=|(?:^|[^a-z0-9_.-])[a-z0-9_-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|authorization|auth[_-](?:key|token|secret|pass(?:word)?|cred(?:ential)?)|cookies?|bearer|cred(?:entials?)?)(?:[_-][a-z0-9_-]*|[0-9]+)?\s*:|(?-u:\b)bearer\s+\S|(?-u:\b)basic\s+(?-i:(?:[A-Za-z0-9+/]{3,}={1,2}|[a-z][A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/]{6,}|[A-Z]{2,}[a-z0-9+/][A-Za-z0-9+/]{5,}|[A-Z][a-z]+[A-Z0-9+/][A-Za-z0-9+/]{4,}|[0-9+/][A-Za-z0-9+/]{7,}))|(?-u:\b)digest\s+[a-z0-9_-]+\s*=|[^\s@:]+:[^\s@]+@)'
+tag_bad_re = r'(?i)(?:[\x00-\x1f\x7f/?#\\]|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|auth(?:orization)?|cookies?|bearer|cred(?:entials?)?)(?:[_.-][a-z0-9_.-]*|[0-9]+)?\s*=|(?:^|[^a-z0-9_.-])[a-z0-9_-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|authorization|auth[_-](?:key|token|secret|pass(?:word)?|cred(?:ential)?)|cookies?|bearer|cred(?:entials?)?)(?:[_-][a-z0-9_-]*|[0-9]+)?\s*:|(?-u:\b)bearer\s+\S|(?-u:\b)basic\s+(?-i:(?:[A-Za-z0-9+/]{3,}={1,2}|[a-z][A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/]{6,}|[A-Z]{2,}[a-z0-9+/][A-Za-z0-9+/]{5,}|[A-Z][a-z]+[A-Z0-9+/][A-Za-z0-9+/]{4,}|[0-9+/][A-Za-z0-9+/]{7,}))|(?-u:\b)digest\s+[a-z0-9_-]+\s*=|[^\s@:]+:[^\s@]+@)'
 tag_balanced_brackets_re = r'^[^\[\]]*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\][^\[\]]*)*$'
 elapsed_re = r'^(?:[0-9]+h(?:[0-9]+m)?(?:[0-9]+(?:\.[0-9]+)?s)?|[0-9]+m(?:[0-9]+(?:\.[0-9]+)?s)?|[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s))$'
-err_url_wrap_re = r'(?:^|:\s+)(?:Get|Post|Head) "https://(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(?::(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?/(?:dns-query|resolve)/?": '
-err_unsafe_re = r'(?i)(?:[\x00-\x1f\x7f]|://|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)bearer\s+\S|(?-u:\b)(?:basic|digest)\s+[a-z0-9+/=._-]{8,}|[^\s@]+:[^\s@]+@|x509:|remote error:\s*tls:\s*(?:(?:bad|unknown|unsupported|expired|revoked)\s+certificate|certificate\s+required)|did not accept ECH|answered the decoy address|(?-u:\b)(?:unexpected )?panic(?-u:\b)|(?-u:\b)40[13]\s+(?:unauthorized|forbidden)(?-u:\b)|snell: server error 1(?-u:\b)|certificate signed by unknown authority|certificate has expired)'
+err_url_wrap_re = r'(?:^|:\s+)(?:Get|Post|Head) "https://(?:\[[0-9a-fA-F]*:[0-9a-fA-F:]+\]|(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)(?::(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?/(?:dns-query|resolve)/?": '
+err_url_wrap_start_re = r'^(?:Get|Post|Head) "https://(?:\[[0-9a-fA-F]*:[0-9a-fA-F:]+\]|(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)(?::(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?/(?:dns-query|resolve)/?": '
+err_sec_re = r'(?i)(?:x509:|remote error:\s*tls:\s*(?:(?:bad|unknown|unsupported|expired|revoked)\s+certificate|certificate\s+required|decrypt error|access denied|insufficient security|handshake failure|illegal parameter)|tls:\s*(?:server rejected ECH|invalid signature by the server certificate|failed to parse certificate|server\x27s certificate)|did not accept ECH|answered the decoy address|(?-u:\b)(?:unexpected )?panic(?-u:\b)|(?-u:\b)40[13]:?\s+(?:unauthorized|forbidden)(?-u:\b)|snell: server error 1(?-u:\b)|certificate signed by unknown authority|certificate has expired)'
+err_unsafe_re = r'(?i)(?:[\x00-\x1f\x7f]|://|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|auth(?:orization)?|cookies?|bearer|cred(?:entials?)?)(?:[_.-][a-z0-9_.-]*|[0-9]+)?\s*=|(?:^|[^a-z0-9_.-])[a-z0-9_-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|authorization|auth[_-](?:key|token|secret|pass(?:word)?|cred(?:ential)?)|cookies?|bearer|cred(?:entials?)?)(?:[_-][a-z0-9_-]*|[0-9]+)?\s*:|(?-u:\b)bearer\s+\S|(?-u:\b)basic\s+(?-i:(?:[A-Za-z0-9+/]{3,}={1,2}|[a-z][A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/]{6,}|[A-Z]{2,}[a-z0-9+/][A-Za-z0-9+/]{5,}|[A-Z][a-z]+[A-Z0-9+/][A-Za-z0-9+/]{4,}|[0-9+/][A-Za-z0-9+/]{7,}))|(?-u:\b)digest\s+[a-z0-9_-]+\s*=|[^\s@:]+:[^\s@]+@|x509:|remote error:\s*tls:\s*(?:(?:bad|unknown|unsupported|expired|revoked)\s+certificate|certificate\s+required|decrypt error|access denied|insufficient security|handshake failure|illegal parameter)|tls:\s*(?:server rejected ECH|invalid signature by the server certificate|failed to parse certificate|server\x27s certificate)|did not accept ECH|answered the decoy address|(?-u:\b)(?:unexpected )?panic(?-u:\b)|(?-u:\b)40[13]:?\s+(?:unauthorized|forbidden)(?-u:\b)|snell: server error 1(?-u:\b)|certificate signed by unknown authority|certificate has expired)'
 
 ident = string(.SYSLOG_IDENTIFIER) ?? ""
 transport_ok = (string(._TRANSPORT) ?? "") == "journal"
@@ -265,7 +266,15 @@ if ident == conn_log_ident {
         if raw_pp != "" {
           # Strip Linux trailing ` (deleted)` once while preserving executable path bytes (including trailing spaces).
           pp = replace(raw_pp, r' \(deleted\)$', "")
-          if starts_with(pp, "/") {
+          pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|auth(?:orization)?|cookies?|bearer|cred(?:entials?)?)(?:[_.-][a-z0-9_.-]*|[0-9]+)?\s*=|(?:^|[^a-z0-9_.-])[a-z0-9_-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|authorization|auth[_-](?:key|token|secret|pass(?:word)?|cred(?:ential)?)|cookies?|bearer|cred(?:entials?)?)(?:[_-][a-z0-9_-]*|[0-9]+)?\s*:|(?-u:\b)bearer\s+\S|(?-u:\b)basic\s+(?-i:(?:[A-Za-z0-9+/]{3,}={1,2}|[a-z][A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/]{6,}|[A-Z]{2,}[a-z0-9+/][A-Za-z0-9+/]{5,}|[A-Z][a-z]+[A-Z0-9+/][A-Za-z0-9+/]{4,}|[0-9+/][A-Za-z0-9+/]{7,}))|(?-u:\b)digest\s+[a-z0-9_-]+\s*=|[^\s@/:]+:[^\s@/]+@|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+          pp_ctrl_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|auth(?:orization)?|cookies?|bearer|cred(?:entials?)?)(?:[_.-][a-z0-9_.-]*|[0-9]+)?\s*=|(?:^|[^a-z0-9_.-])[a-z0-9_-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|authorization|auth[_-](?:key|token|secret|pass(?:word)?|cred(?:ential)?)|cookies?|bearer|cred(?:entials?)?)(?:[_-][a-z0-9_-]*|[0-9]+)?\s*:|(?-u:\b)bearer\s+\S|(?-u:\b)basic\s+(?-i:(?:[A-Za-z0-9+/]{3,}={1,2}|[a-z][A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/]{6,}|[A-Z]{2,}[a-z0-9+/][A-Za-z0-9+/]{5,}|[A-Z][a-z]+[A-Z0-9+/][A-Za-z0-9+/]{4,}|[0-9+/][A-Za-z0-9+/]{7,}))|(?-u:\b)digest\s+[a-z0-9_-]+\s*=|[^\s@/:]+:[^\s@/]+@|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+          pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
+          # Strip at most one remaining literal ` (deleted)` BEFORE control-byte expansion and collapse
+          # repeated slashes so a legitimate `/bin/app (deleted) (deleted)` -> `/bin/app (deleted)` passes
+          # while `/usr/bin/python3\x01(deleted)`, `//usr/bin/curl arg`, and `/usr/./bin/curl arg` are caught.
+          pp_nodel = replace(replace(pp, r' \(deleted\)$', ""), r'/{2,}', "/")
+          if starts_with(pp, "/") && !match(pp_nodel, pp_dot_seg_re) {
             # Extract UCC profile from the strict clean prefix BEFORE URL/argv screening or control-byte sanitization,
             # so a hostile suffix (`#`, `?`, ` -x`, positional args, control bytes) omits/sanitizes process_path with
             # partial=true without stripping UCC profile attribution.
@@ -274,22 +283,18 @@ if ident == conn_log_ident {
               ev.profile = string!(pm.profile)
             }
           }
-          # Reject URL-shaped or CLI-argv-shaped process_path values (contract § 1, A03, DM09), including
-          # NUL-delimited `/proc/<pid>/cmdline` argv or control-byte-delimited flags/args, while keeping
-          # valid spaced executable paths such as `/Applications/Google Chrome.app/...` or `/opt/Client - Beta/...`.
-          pp_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-          pp_ctrl_bad_re = r'(?i)(?:://|[?#]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/[^\s/]+/|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|(?-u:\b)(?:bearer|basic|digest)\s+\S|[^\s@]+:[^\s@]+@|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
-          pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/s?bin|(?:var/)?run/(?:current-system/sw|booted-system/sw|wrappers)/s?bin|nix/profile/s?bin|nix/var/nix/profiles/(?:default|system)(?:-\d+-link)?(?:/sw)?/s?bin|root/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin)/[^\s/]+|(?:etc/profiles/per-user|nix/var/nix/profiles/per-user)/[^\s/]+/(?:profile(?:-\d+-link)?/)?s?bin/[^\s/]+|home/[^\s/]+/(?:\.nix-profile|\.local/state/nix/profile|\.local)/s?bin/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
-          pp_dot_seg_re = r'/(?:\.\.?)(?:/|\s|$)'
-          # Strip at most one remaining literal ` (deleted)` BEFORE control-byte expansion and collapse
-          # repeated slashes so a legitimate `/bin/app (deleted) (deleted)` -> `/bin/app (deleted)` passes
-          # while `/usr/bin/python3\x01(deleted)`, `//usr/bin/curl arg`, and `/usr/./bin/curl arg` are caught.
-          pp_nodel = replace(replace(pp, r' \(deleted\)$', ""), r'/{2,}', "/")
-          pp_ctrl_spaced = replace(pp, r'[\x00-\x1f\x7f]', " ")
-          pp_nodel_ctrl_spaced = replace(pp_nodel, r'[\x00-\x1f\x7f]', " ")
-          if !starts_with(pp, "/") || match(pp, r'\x00') || match(pp, pp_bad_re) || match(pp_nodel, pp_bin_arg_re) || match(pp_nodel, pp_dot_seg_re) || match(pp_ctrl_spaced, pp_ctrl_bad_re) || match(pp_nodel_ctrl_spaced, pp_bin_arg_re) || match(pp_nodel_ctrl_spaced, pp_dot_seg_re) {
+          pp_has_ctrl = match(pp, r'[\x01-\x1f\x7f]')
+          pp_bad = !starts_with(pp, "/") || match(pp, r'\x00') || match(pp, pp_bad_re) || match(pp_nodel, pp_bin_arg_re) || match(pp_nodel, pp_dot_seg_re)
+          if !pp_bad && pp_has_ctrl {
+            pp_ctrl_spaced = replace(pp, r'[\x01-\x1f\x7f]', " ")
+            pp_nodel_ctrl_spaced = replace(pp_nodel, r'[\x01-\x1f\x7f]', " ")
+            if match(pp_ctrl_spaced, pp_ctrl_bad_re) || match(pp_nodel_ctrl_spaced, pp_bin_arg_re) || match(pp_nodel_ctrl_spaced, pp_dot_seg_re) {
+              pp_bad = true
+            }
+          }
+          if pp_bad {
             ev.partial = true
-          } else if !match(pp, r'[\x01-\x1f\x7f]') {
+          } else if !pp_has_ctrl {
             ev.process_path = pp
           } else {
             ev.process_path = replace(pp, r'[\x01-\x1f\x7f]', "?")
@@ -298,10 +303,18 @@ if ident == conn_log_ident {
         }
         raw_ou = if ou_present { string!(doc.os_user) } else { "" }
         if raw_ou != "" {
-          ou_ctrl_spaced = replace(raw_ou, r'[\x01-\x1f\x7f]', " ")
-          if match(raw_ou, tag_url_re) || match(ou_ctrl_spaced, tag_url_re) || match(raw_ou, r'\x00') {
+          ou_has_ctrl = match(raw_ou, r'[\x01-\x1f\x7f]')
+          ou_bad = match(raw_ou, r'\x00') || match(raw_ou, tag_url_re)
+          if !ou_bad && ou_has_ctrl {
+            ou_ctrl_spaced = replace(raw_ou, r'[\x01-\x1f\x7f]', " ")
+            ou_ctrl_tight = replace(raw_ou, r'[\x01-\x1f\x7f]', "_")
+            if match(ou_ctrl_spaced, tag_url_re) || match(ou_ctrl_tight, tag_url_re) {
+              ou_bad = true
+            }
+          }
+          if ou_bad {
             ev.partial = true
-          } else if match(raw_ou, r'[\x01-\x1f\x7f]') {
+          } else if ou_has_ctrl {
             ev.os_user = replace(raw_ou, r'[\x01-\x1f\x7f]', "?")
             ev.partial = true
           } else {
@@ -313,12 +326,22 @@ if ident == conn_log_ident {
         cg = replace(raw_cg, r'^0::', "")
         if cg != "" {
           # Require a clean `/`-rooted cgroup path/unit (no URL scheme, `?`, `#`, raw `\`, or whitespace; A03),
-          # while allowing canonical systemd `\x[0-9a-f]{2}` hex escapes (e.g. `system-sshd\x2dvsock.slice`).
-          cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|token|password|passwd|secret|api[_-]?key|auth(?:orization)?|cookie|bearer|cred(?:ential)?)(?:[_.-][a-z0-9_.-]*)?\s*[:=]|[^\s@]+:[^\s@]+@)'
-          cg_norm = replace(cg, r'\\x[0-9a-f]{2}', "_")
-          if !starts_with(cg, "/") || match(cg, r'\x00') || match(cg_norm, cg_bad_re) {
+          # while allowing canonical systemd `\x[0-9a-f]{2}` hex escapes (e.g. `system-sshd\x2dvsock.slice`)
+          # without blinding security-significant escaped delimiters (`=`, `:`, `/`, `?`, `#`, `@`, space).
+          cg_bad_re = r'(?i)(?:://|[?#\s\\]|/view/|(?:^|[^a-z0-9+.-])(?:https?|ftp|wss?|file|data|javascript):|(?:^|[^a-z0-9_.-])[a-z0-9_.-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|auth(?:orization)?|cookies?|bearer|cred(?:entials?)?)(?:[_.-][a-z0-9_.-]*|[0-9]+)?\s*=|(?:^|[^a-z0-9_.-])[a-z0-9_-]*(?:psk|tokens?|passwords?|passwd|secrets?(?:key)?|api[_-]?keys?|authorization|auth[_-](?:key|token|secret|pass(?:word)?|cred(?:ential)?)|cookies?|bearer|cred(?:entials?)?)(?:[_-][a-z0-9_-]*|[0-9]+)?\s*:|(?-u:\b)bearer\s+\S|(?-u:\b)basic\s+(?-i:(?:[A-Za-z0-9+/]{3,}={1,2}|[a-z][A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/]{6,}|[A-Z]{2,}[a-z0-9+/][A-Za-z0-9+/]{5,}|[A-Z][a-z]+[A-Z0-9+/][A-Za-z0-9+/]{4,}|[0-9+/][A-Za-z0-9+/]{7,}))|(?-u:\b)digest\s+[a-z0-9_-]+\s*=|[^\s@/:]+:[^\s@/]+@)'
+          cg_norm = replace(replace(replace(replace(replace(replace(replace(replace(replace(cg, r'\\x3d', "="), r'\\x3a', ":"), r'\\x2f', "/"), r'\\x3f', "?"), r'\\x23', "#"), r'\\x40', "@"), r'\\x20', " "), r'\\x09', " "), r'\\x[0-9a-f]{2}', "_")
+          cg_has_ctrl = match(cg, r'[\x01-\x1f\x7f]')
+          cg_bad = !starts_with(cg, "/") || match(cg, r'\x00') || match(cg_norm, cg_bad_re)
+          if !cg_bad && cg_has_ctrl {
+            cg_ctrl_spaced = replace(cg_norm, r'[\x01-\x1f\x7f]', " ")
+            cg_ctrl_tight = replace(cg_norm, r'[\x01-\x1f\x7f]', "_")
+            if match(cg_ctrl_spaced, cg_bad_re) || match(cg_ctrl_tight, cg_bad_re) {
+              cg_bad = true
+            }
+          }
+          if cg_bad {
             ev.partial = true
-          } else if match(cg, r'[\x01-\x1f\x7f]') {
+          } else if cg_has_ctrl {
             ev.cgroup = replace(cg, r'[\x01-\x1f\x7f]', "?")
             ev.partial = true
           } else {
@@ -327,10 +350,18 @@ if ident == conn_log_ident {
         }
         raw_iu = if iu_present { string!(doc.inbound_user) } else { "" }
         if raw_iu != "" {
-          iu_ctrl_spaced = replace(raw_iu, r'[\x01-\x1f\x7f]', " ")
-          if match(raw_iu, tag_url_re) || match(iu_ctrl_spaced, tag_url_re) || match(raw_iu, r'\x00') {
+          iu_has_ctrl = match(raw_iu, r'[\x01-\x1f\x7f]')
+          iu_bad = match(raw_iu, r'\x00') || match(raw_iu, tag_url_re)
+          if !iu_bad && iu_has_ctrl {
+            iu_ctrl_spaced = replace(raw_iu, r'[\x01-\x1f\x7f]', " ")
+            iu_ctrl_tight = replace(raw_iu, r'[\x01-\x1f\x7f]', "_")
+            if match(iu_ctrl_spaced, tag_url_re) || match(iu_ctrl_tight, tag_url_re) {
+              iu_bad = true
+            }
+          }
+          if iu_bad {
             ev.partial = true
-          } else if match(raw_iu, r'[\x01-\x1f\x7f]') {
+          } else if iu_has_ctrl {
             ev.inbound_user = replace(raw_iu, r'[\x01-\x1f\x7f]', "?")
             ev.partial = true
           } else {
@@ -369,20 +400,23 @@ if ident == conn_log_ident {
     if hdr_ansi_err == null {
       ha_s = string!(hdr_ansi.hdr)
       if length(orig_text_msg) > length(ha_s) {
-        raw_msg = strip_ansi_escape_codes(ha_s) + slice!(orig_text_msg, length(ha_s))
+        raw_msg = replace(ha_s, r'\x1b\[[0-9;]*m', "") + slice!(orig_text_msg, length(ha_s))
       }
     } else {
       hdr_ansi2, hdr_ansi2_err = parse_regex(
         orig_text_msg,
-        r'^(?P<hdr>(?:\x1b\[[0-9;]*m)*(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2}(?:\x1b\[[0-9;]*m)* +)?(?:\x1b\[[0-9;]*m)*(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\x1b\[[0-9;]*m)*(?:\[\d+\])?(?:\x1b\[[0-9;]*m)*\s+)'
+        r'^(?P<hdr>(?:\x1b\[[0-9;]*m)*(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\x1b\[[0-9;]*m)*\s+)?(?:\x1b\[[0-9;]*m)*(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?:\x1b\[[0-9;]*m)*(?:\[\d+\])?(?:\x1b\[[0-9;]*m)*\s+)'
       )
       if hdr_ansi2_err == null {
         ha_s2 = string!(hdr_ansi2.hdr)
         if length(orig_text_msg) > length(ha_s2) {
-          raw_msg = strip_ansi_escape_codes(ha_s2) + slice!(orig_text_msg, length(ha_s2))
+          raw_msg = replace(ha_s2, r'\x1b\[[0-9;]*m', "") + slice!(orig_text_msg, length(ha_s2))
         }
       }
     }
+  }
+  if match(raw_msg, r'\x1b') {
+    raw_text_bad_ctrl = true
   }
   text_date_bad = false
   td_m, td_err = parse_regex(raw_msg, r'^(?:(?P<tz>[-+]\d{4})\s+)?(?P<ymd>\d{4}-\d{2}-\d{2})\s+(?P<hms>\d{2}:\d{2}:\d{2})\s+')
@@ -399,10 +433,19 @@ if ident == conn_log_ident {
   }
   dns_m, dns_err = parse_regex(
     raw_msg,
-    r'^(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2} +)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])? +(?:\[\d+ +[^\]]+\] +)?dns: +(?:exchanged|cached|refreshed) +(?P<rtype>A|AAAA) +(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.? +(?P<ttl>[0-9]+) +IN +(?P<rtype2>A|AAAA) +(?P<ip>[^\x00-\x1f\x7f\s]+)$'
+    r'^(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2} +)?(?:TRACE|DEBUG|INFO)(?:\[\d+\])? +(?:\[(?P<cid>\d+) +(?P<elapsed>[^\]]+)\] +)?dns: +(?:exchanged|cached|refreshed) +(?P<rtype>A|AAAA) +(?P<fqdn>[^\x00-\x1f\x7f\s]+?)\.? +(?P<ttl>[0-9]+) +IN +(?P<rtype2>A|AAAA) +(?P<ip>[^\x00-\x1f\x7f\s]+)$'
   )
   if dns_err == null {
-    if raw_text_bad_ctrl || text_date_bad {
+    dns_cid_ok = true
+    if is_string(dns_m.cid) && string!(dns_m.cid) != "" {
+      dc_s = string!(dns_m.cid)
+      dc_i, dc_err = parse_int(dc_s, base: 10)
+      dc_el = if is_string(dns_m.elapsed) { string!(dns_m.elapsed) } else { "" }
+      if !match(dc_s, r'^\d{1,10}$') || dc_err != null || dc_i < 0 || dc_i > 4294967295 || !match(dc_el, elapsed_re) {
+        dns_cid_ok = false
+      }
+    }
+    if raw_text_bad_ctrl || text_date_bad || !dns_cid_ok {
       . = {
         "_proxy_kind": "rejected",
         "_metric_source": source_label,
@@ -446,9 +489,18 @@ if ident == conn_log_ident {
   } else {
     warn_m, warn_err = parse_regex(
       raw_msg,
-      r'^(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2} +)?ERROR(?:\[\d+\])? +(?:\[\d+ +[^\]]+\] +)?conn-log:\s+conn_log\s+(?P<kind>open failed|encode failed|write failed|queue overflow)(?::\s+.*?)?\s+\(dropped_delta=(?P<delta>\d+),\s+dropped=\d+,\s+write_errors=\d+\)$'
+      r'^(?:(?:[-+]\d{4} +)?\d{4}-\d{2}-\d{2} +\d{2}:\d{2}:\d{2} +)?ERROR(?:\[\d+\])? +(?:\[(?P<cid>\d+) +(?P<elapsed>[^\]]+)\] +)?conn-log:\s+conn_log\s+(?P<kind>open failed|encode failed|write failed|queue overflow)(?::\s+.*?)?\s+\(dropped_delta=(?P<delta>\d+),\s+dropped=\d+,\s+write_errors=\d+\)$'
     )
-    if !raw_text_bad_ctrl && !text_date_bad && warn_err == null && length(raw_msg) <= 4096 && !match(raw_msg, err_unsafe_re) {
+    warn_cid_ok = true
+    if warn_err == null && is_string(warn_m.cid) && string!(warn_m.cid) != "" {
+      wc_s = string!(warn_m.cid)
+      wc_i, wc_err = parse_int(wc_s, base: 10)
+      wc_el = if is_string(warn_m.elapsed) { string!(warn_m.elapsed) } else { "" }
+      if !match(wc_s, r'^\d{1,10}$') || wc_err != null || wc_i < 0 || wc_i > 4294967295 || !match(wc_el, elapsed_re) {
+        warn_cid_ok = false
+      }
+    }
+    if !raw_text_bad_ctrl && !text_date_bad && warn_err == null && warn_cid_ok && length(raw_msg) <= 4096 && !match(raw_msg, err_unsafe_re) {
       d, d_err = parse_int(warn_m.delta, base: 10)
       if d_err != null || d < 0 {
         . = {
@@ -723,45 +775,30 @@ if ident == conn_log_ident {
       # (`connection: open` / `connection: listen packet connection` -> `text_dial_error`)
       # and sing-box-oix `outbound/{oix,urltest,selector}` + `outbound not found` parity
       # (valid bounded routine errors stay `ignore` or `text_dial_error`; malformed,
-      # security, credential, or FATAL/PANIC targeted errors classify `rejected`).
-      is_targeted_oix = match(raw_msg, r'(?:(?:outbound|endpoint)/(?:oix|urltest|selector)(?:\[|:|\s|$)|(?:router|connection):\s+outbound\s+not\s+found(?::|\s|$)|\]:\s*outbound\s+not\s+found(?::|\s|$))')
+      # security, credential, or FATAL/PANIC targeted errors unconditionally fail closed
+      # to `rejected`, preserving `_corr_dial_err = true` on keyed countable dial failures).
       so_emit_dial_err = false
       so_ok = false
-      so_force_reject = false
+      so_force_reject = raw_text_bad_ctrl || text_date_bad || length(raw_msg) > 4096
       so_cid = ""
       so_onf_cand = ""
       so_oix_proto = ""
       so_oix_tag = ""
       so_oix_reason = ""
       so_allow_bare_dial = false
-      if raw_text_bad_ctrl || text_date_bad || length(raw_msg) > 4096 ||
-         match(raw_msg, r'^(?:(?:[-+]\d{4}\s+)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?(?:FATAL|PANIC)(?:\[\d+\])?\s') {
-        so_force_reject = true
-      } else {
-        if match(raw_msg, cred_only_re) {
-          so_force_reject = true
-        }
-        if !so_force_reject && contains(raw_msg, "]: ") {
-          so_tail_parts = split(raw_msg, "]: ", limit: 2)
-          if length(so_tail_parts) == 2 {
-            so_raw_tail = string!(so_tail_parts[1])
-            so_tail_for_unsafe = if contains(raw_msg, "connection: open ") { replace(so_raw_tail, err_url_wrap_re, ": ") } else { so_raw_tail }
-            if match(so_tail_for_unsafe, err_unsafe_re) {
-              so_force_reject = true
-            }
-          }
-        }
-      }
+      so_pfx_scan = if length(raw_msg) > 512 { slice!(raw_msg, 0, 512) } else { raw_msg }
+      so_pfx_line = string!(split(so_pfx_scan, r'[\r\n]', limit: 2)[0])
       so_h, so_h_err = parse_regex(
-        raw_msg,
+        so_pfx_line,
         r'^(?P<pfx>(?:(?:[-+](?:0[0-9]|1[0-4])[0-5][0-9] +)?[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) +(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] +)?(?P<level>ERROR|FATAL|PANIC)(?:\[\d+\])? +)'
       )
       so_level = if so_h_err == null { string!(so_h.level) } else { "" }
-      if so_level == "FATAL" || so_level == "PANIC" {
+      if so_h_err != null || so_level != "ERROR" {
         so_force_reject = true
       }
-      if !raw_text_bad_ctrl && !text_date_bad && length(raw_msg) <= 4096 && so_h_err == null && so_level == "ERROR" && length(raw_msg) > length(string!(so_h.pfx)) {
-        so_body = slice!(raw_msg, length(string!(so_h.pfx)))
+      if !text_date_bad && so_h_err == null && so_level == "ERROR" && length(so_pfx_line) > length(string!(so_h.pfx)) {
+        so_pfx_body = slice!(so_pfx_line, length(string!(so_h.pfx)))
+        so_body = if !so_force_reject && length(raw_msg) > length(string!(so_h.pfx)) { slice!(raw_msg, length(string!(so_h.pfx))) } else { so_pfx_body }
         so_rest = so_body
         so_cid_bad = false
         so_has_cid = false
@@ -793,10 +830,6 @@ if ident == conn_log_ident {
               de_raw_reason = if length(de_parts) == 2 { string!(de_parts[1]) } else { "" }
               de_reason = strip_whitespace(de_raw_reason)
               de_proto = string!(de_m.proto)
-              de_reason_unsafe = de_reason != "" && match(replace(de_reason, err_url_wrap_re, ": "), err_unsafe_re)
-              if de_reason_unsafe {
-                so_force_reject = true
-              }
               de_dest = string!(de_m.dest)
               de_dest_countable = false
               de_dest_noncountable = false
@@ -847,23 +880,36 @@ if ident == conn_log_ident {
                   }
                 }
               }
-              de_tag_clean = length(de_parts) == 2 && de_tag != "" && de_tag == strip_whitespace(de_tag) && !match(de_tag, tag_bad_re) && !contains(de_tag, ": ") && match(de_tag, tag_balanced_brackets_re) && de_reason != "" && de_raw_reason == de_reason
-              if de_tag_clean && so_has_cid && de_dest_countable {
+              de_tag_ok = length(de_parts) == 2 && de_tag != "" && de_tag == strip_whitespace(de_tag) && !match(de_tag, tag_bad_re) && !match(de_tag, err_sec_re) && !contains(de_tag, ": ") && match(de_tag, tag_balanced_brackets_re) && de_reason != ""
+              if de_tag_ok && so_has_cid && de_dest_countable {
                 so_emit_dial_err = true
               }
-              if de_tag_clean && !de_reason_unsafe && (de_dest_countable || de_dest_noncountable) {
-                if starts_with(de_reason, "outbound not found:") {
-                  is_targeted_oix = true
-                  if starts_with(de_reason, "outbound not found: ") {
-                    so_onf_cand = slice!(de_reason, 20)
+              if !so_force_reject {
+                de_unsafe_subj = de_reason
+                if starts_with(de_reason, "node ") {
+                  de_np = split(slice!(de_reason, 5), ": ", limit: 2)
+                  if length(de_np) == 2 && !match(string!(de_np[0]), tag_bad_re) && !match(string!(de_np[0]), err_sec_re) {
+                    de_unsafe_subj = string!(de_np[1])
                   }
-                } else if de_proto == "oix" || de_proto == "urltest" || de_proto == "selector" {
-                  so_oix_proto = de_proto
-                  so_oix_tag = de_tag
-                  so_oix_reason = de_reason
-                  so_allow_bare_dial = true
-                } else {
-                  so_ok = true
+                }
+                de_unsafe_check = if contains(de_unsafe_subj, "https://") { replace(de_unsafe_subj, err_url_wrap_re, ": ") } else { de_unsafe_subj }
+                de_reason_unsafe = de_reason != "" && match(de_unsafe_check, err_unsafe_re)
+                if de_reason_unsafe {
+                  so_force_reject = true
+                }
+                if de_tag_ok && de_raw_reason == de_reason && !de_reason_unsafe && (de_dest_countable || de_dest_noncountable) {
+                  if de_reason == "outbound not found" || starts_with(de_reason, "outbound not found:") {
+                    if starts_with(de_reason, "outbound not found: ") {
+                      so_onf_cand = slice!(de_reason, 20)
+                    }
+                  } else if de_proto == "oix" || de_proto == "urltest" || de_proto == "selector" {
+                    so_oix_proto = de_proto
+                    so_oix_tag = de_tag
+                    so_oix_reason = de_reason
+                    so_allow_bare_dial = true
+                  } else {
+                    so_ok = true
+                  }
                 }
               }
             }
@@ -879,47 +925,55 @@ if ident == conn_log_ident {
               lp_raw_reason = if length(lp_parts) == 2 { string!(lp_parts[1]) } else { "" }
               lp_reason = strip_whitespace(lp_raw_reason)
               lp_proto = string!(lp_m.proto)
-              lp_reason_unsafe = lp_reason != "" && match(lp_reason, err_unsafe_re)
-              if lp_reason_unsafe {
-                so_force_reject = true
-              }
-              lp_tag_clean = length(lp_parts) == 2 && lp_tag != "" && lp_tag == strip_whitespace(lp_tag) && !match(lp_tag, tag_bad_re) && !contains(lp_tag, ": ") && match(lp_tag, tag_balanced_brackets_re) && lp_reason != "" && lp_raw_reason == lp_reason
-              if lp_tag_clean {
+              lp_tag_ok = length(lp_parts) == 2 && lp_tag != "" && lp_tag == strip_whitespace(lp_tag) && !match(lp_tag, tag_bad_re) && !match(lp_tag, err_sec_re) && !contains(lp_tag, ": ") && match(lp_tag, tag_balanced_brackets_re) && lp_reason != ""
+              if lp_tag_ok {
                 so_emit_dial_err = true
               }
-              if lp_tag_clean && !lp_reason_unsafe {
-                if starts_with(lp_reason, "outbound not found:") {
-                  is_targeted_oix = true
-                  if starts_with(lp_reason, "outbound not found: ") {
-                    so_onf_cand = slice!(lp_reason, 20)
+              if !so_force_reject {
+                lp_unsafe_subj = lp_reason
+                if starts_with(lp_reason, "node ") {
+                  lp_np = split(slice!(lp_reason, 5), ": ", limit: 2)
+                  if length(lp_np) == 2 && !match(string!(lp_np[0]), tag_bad_re) && !match(string!(lp_np[0]), err_sec_re) {
+                    lp_unsafe_subj = string!(lp_np[1])
                   }
-                } else if lp_proto == "oix" || lp_proto == "urltest" || lp_proto == "selector" {
-                  so_oix_proto = lp_proto
-                  so_oix_tag = lp_tag
-                  so_oix_reason = lp_reason
-                  so_allow_bare_dial = true
-                } else {
-                  so_ok = true
+                }
+                lp_reason_unsafe = lp_reason != "" && match(lp_unsafe_subj, err_unsafe_re)
+                if lp_reason_unsafe {
+                  so_force_reject = true
+                }
+                if lp_tag_ok && lp_raw_reason == lp_reason && !lp_reason_unsafe {
+                  if lp_reason == "outbound not found" || starts_with(lp_reason, "outbound not found:") {
+                    if starts_with(lp_reason, "outbound not found: ") {
+                      so_onf_cand = slice!(lp_reason, 20)
+                    }
+                  } else if lp_proto == "oix" || lp_proto == "urltest" || lp_proto == "selector" {
+                    so_oix_proto = lp_proto
+                    so_oix_tag = lp_tag
+                    so_oix_reason = lp_reason
+                    so_allow_bare_dial = true
+                  } else {
+                    so_ok = true
+                  }
                 }
               }
             }
-          } else if so_has_cid && starts_with(so_rest, "router: outbound not found:") {
+          } else if !so_force_reject && so_has_cid && starts_with(so_rest, "router: outbound not found:") {
             if starts_with(so_rest, "router: outbound not found: ") {
               so_onf_cand = slice!(so_rest, 28)
             }
-          } else if so_has_cid && starts_with(so_rest, "connection: outbound not found:") {
+          } else if !so_force_reject && so_has_cid && starts_with(so_rest, "connection: outbound not found:") {
             if starts_with(so_rest, "connection: outbound not found: ") {
               so_onf_cand = slice!(so_rest, 32)
             }
-          } else if starts_with(so_rest, "outbound/oix[") || starts_with(so_rest, "outbound/urltest[") || starts_with(so_rest, "outbound/selector[") {
+          } else if !so_force_reject && (starts_with(so_rest, "outbound/oix[") || starts_with(so_rest, "outbound/urltest[") || starts_with(so_rest, "outbound/selector[")) {
             so_oh, so_oh_err = parse_regex(so_rest, r'^outbound/(?P<proto>oix|urltest|selector)\[(?P<tail>.+)$')
             if so_oh_err == null {
               so_proto = string!(so_oh.proto)
               so_parts = split(string!(so_oh.tail), "]: ", limit: 2)
               so_tag = if length(so_parts) == 2 { string!(so_parts[0]) } else { "" }
-              if length(so_parts) == 2 && so_tag != "" && so_tag == strip_whitespace(so_tag) && !match(so_tag, tag_bad_re) && !contains(so_tag, ": ") && match(so_tag, tag_balanced_brackets_re) {
+              if length(so_parts) == 2 && so_tag != "" && so_tag == strip_whitespace(so_tag) && !match(so_tag, tag_bad_re) && !match(so_tag, err_sec_re) && !contains(so_tag, ": ") && match(so_tag, tag_balanced_brackets_re) {
                 so_ebody = string!(so_parts[1])
-                if starts_with(so_ebody, "outbound not found:") {
+                if so_ebody == "outbound not found" || starts_with(so_ebody, "outbound not found:") {
                   if starts_with(so_ebody, "outbound not found: ") {
                     so_onf_cand = slice!(so_ebody, 20)
                   }
@@ -933,7 +987,7 @@ if ident == conn_log_ident {
           }
         }
       }
-      if !so_ok && so_onf_cand != "" {
+      if !so_force_reject && !so_ok && so_onf_cand != "" {
         if so_onf_cand == strip_whitespace(so_onf_cand) &&
            length(so_onf_cand) <= 128 &&
            !match(so_onf_cand, tag_bad_re) &&
@@ -943,7 +997,7 @@ if ident == conn_log_ident {
           so_ok = true
         }
       }
-      if !so_ok && so_oix_proto != "" {
+      if !so_force_reject && !so_ok && so_oix_proto != "" {
         so_ut = ""
         if so_oix_proto == "oix" {
           so_opfx = "node " + so_oix_tag + ": "
@@ -952,14 +1006,14 @@ if ident == conn_log_ident {
             so_ok = true
           } else if starts_with(so_oix_reason, so_opfx) {
             so_ut = slice!(so_oix_reason, length(so_opfx))
-          } else if so_allow_bare_dial && !starts_with(downcase(so_oix_reason), "node ") {
+          } else if so_allow_bare_dial && !match(so_oix_reason, r'^(?i)node ') {
             so_ut = so_oix_reason
           }
         } else if starts_with(so_oix_reason, "node ") {
           so_up = split(slice!(so_oix_reason, 5), ": ", limit: 2)
           so_un = if length(so_up) == 2 { string!(so_up[0]) } else { "" }
           so_ur = if length(so_up) == 2 { string!(so_up[1]) } else { "" }
-          if length(so_up) == 2 && so_un != "" && so_un == strip_whitespace(so_un) && !match(so_un, tag_bad_re) && !contains(so_un, ": ") && match(so_un, tag_balanced_brackets_re) {
+          if length(so_up) == 2 && so_un != "" && so_un == strip_whitespace(so_un) && !match(so_un, tag_bad_re) && !match(so_un, err_sec_re) && !contains(so_un, ": ") && match(so_un, tag_balanced_brackets_re) {
             if so_ur == "snell reply: snell: server error 2: request denied" ||
                so_ur == "snell reply: snell: server error 4: setup failed" {
               so_ok = true
@@ -967,12 +1021,12 @@ if ident == conn_log_ident {
               so_ut = so_ur
             }
           }
-        } else if so_allow_bare_dial && !starts_with(downcase(so_oix_reason), "node ") {
+        } else if so_allow_bare_dial && !match(so_oix_reason, r'^(?i)node ') {
           so_ut = so_oix_reason
         }
         if !so_ok && so_ut != "" {
-          if so_allow_bare_dial && match(so_ut, err_url_wrap_re) {
-            so_ut = replace(so_ut, err_url_wrap_re, "")
+          if so_allow_bare_dial && contains(so_ut, "https://") && match(so_ut, err_url_wrap_start_re) {
+            so_ut = replace(so_ut, err_url_wrap_start_re, "", count: 1)
           }
           if so_ut == "tls: handshake: context deadline exceeded" ||
              so_ut == "tls: handshake: context canceled" ||
@@ -989,20 +1043,44 @@ if ident == conn_log_ident {
                so_ut == "i/o timeout" ||
                so_ut == "context deadline exceeded" ||
                so_ut == "context canceled" ||
-               so_ut == "operation was canceled")) {
+               so_ut == "operation was canceled" ||
+               so_ut == "connection reset by peer" ||
+               so_ut == "broken pipe" ||
+               so_ut == "use of closed network connection" ||
+               so_ut == "network is unreachable" ||
+               so_ut == "no route to host" ||
+               so_ut == "connection refused" ||
+               so_ut == "connection timed out")) {
             so_ok = true
-          } else if length(so_ut) <= 256 && so_allow_bare_dial && (starts_with(so_ut, "dial tcp") || starts_with(so_ut, "dial udp")) && contains(so_ut, ": lookup ") {
+          } else if length(so_ut) <= 256 && (starts_with(so_ut, "tcp: dial tcp") || (so_allow_bare_dial && (starts_with(so_ut, "dial tcp") || starts_with(so_ut, "dial udp")))) && contains(so_ut, ": lookup ") {
             so_lm, so_lerr = parse_regex(
               so_ut,
-              r'^dial (?:tcp|udp)[46]?: lookup (?P<host>[^:\s/]+): (?:no such host|i/o timeout|server misbehaving|temporary failure in name resolution|operation was canceled|context deadline exceeded|context canceled)$'
+              r'^(?:tcp: )?dial (?:tcp|udp)[46]?: lookup (?P<host>[^:\s/]+)(?: on (?P<srv>\[[^\]]+\]:\d+|[^:\s/]+:\d+))?: (?:no such host|i/o timeout|server misbehaving|temporary failure in name resolution|operation was canceled|context deadline exceeded|context canceled)$'
             )
             if so_lerr == null {
               so_lh = downcase(replace(string!(so_lm.host), r'\.$', ""))
-              if so_lh != "" && length(so_lh) <= 253 && !match(so_lh, r'[a-z0-9-]{64}') && !is_ipv4(so_lh) && !is_ipv6(so_lh) && !match(so_lh, tag_bad_re) && (match(so_lh, fqdn_re) || (match(so_lh, single_label_re) && match(so_lh, r'[a-z]'))) {
+              so_srv = if is_string(so_lm.srv) { string!(so_lm.srv) } else { "" }
+              so_srv_ok = so_srv == ""
+              if !so_srv_ok {
+                if starts_with(so_srv, "[") {
+                  s6, s6_err = parse_regex(so_srv, r'^\[(?P<ip>[^\]]+)\]:(?P<port>[1-9][0-9]{0,4})$')
+                  if s6_err == null {
+                    s_p = parse_int(s6.port, base: 10) ?? 0
+                    if is_ipv6(string!(s6.ip)) && s_p >= 1 && s_p <= 65535 { so_srv_ok = true }
+                  }
+                } else {
+                  s4, s4_err = parse_regex(so_srv, r'^(?P<ip>[^:\s]+):(?P<port>[1-9][0-9]{0,4})$')
+                  if s4_err == null {
+                    s_p = parse_int(s4.port, base: 10) ?? 0
+                    if is_ipv4(string!(s4.ip)) && s_p >= 1 && s_p <= 65535 { so_srv_ok = true }
+                  }
+                }
+              }
+              if so_srv_ok && so_lh != "" && so_lh != "invalid.invalid" && length(so_lh) <= 253 && !match(so_lh, r'[a-z0-9-]{64}') && !is_ipv4(so_lh) && !is_ipv6(so_lh) && !match(so_lh, tag_bad_re) && (match(so_lh, fqdn_re) || (match(so_lh, single_label_re) && match(so_lh, r'[a-z]'))) {
                 so_ok = true
               }
             }
-          } else if length(so_ut) <= 256 && (starts_with(so_ut, "tcp: dial tcp") || (so_allow_bare_dial && (starts_with(so_ut, "dial tcp") || starts_with(so_ut, "dial udp"))) || starts_with(so_ut, "tls: handshake: ")) {
+          } else if length(so_ut) <= 256 && (starts_with(so_ut, "tcp: dial tcp") || (so_allow_bare_dial && (starts_with(so_ut, "dial tcp") || starts_with(so_ut, "dial udp") || starts_with(so_ut, "read tcp") || starts_with(so_ut, "write tcp") || starts_with(so_ut, "read udp") || starts_with(so_ut, "write udp"))) || starts_with(so_ut, "tls: handshake: ")) {
             so_net = ""
             so_ep1 = ""
             so_ep2 = ""
@@ -1034,10 +1112,10 @@ if ident == conn_log_ident {
                   if so_ep2 != "" { so_ep1_min = 0 }
                 }
               }
-            } else if starts_with(so_ut, "tls: handshake: read tcp") || starts_with(so_ut, "tls: handshake: write tcp") {
+            } else if starts_with(so_ut, "tls: handshake: read tcp") || starts_with(so_ut, "tls: handshake: write tcp") || (so_allow_bare_dial && (starts_with(so_ut, "read tcp") || starts_with(so_ut, "write tcp") || starts_with(so_ut, "read udp") || starts_with(so_ut, "write udp"))) {
               so_hm, so_herr = parse_regex(
                 so_ut,
-                r'^(?P<pfx>tls: handshake: (?P<op>read|write) (?P<net>tcp[46]?) (?P<b1>\S+?)->(?P<b2>\S+?): )'
+                r'^(?P<pfx>(?:tls: handshake: )?(?P<op>read|write) (?P<net>(?:tcp|udp)[46]?) (?P<b1>\S+?)->(?P<b2>\S+?): )'
               )
               if so_herr == null && length(so_ut) > length(string!(so_hm.pfx)) {
                 so_op = string!(so_hm.op)
@@ -1094,7 +1172,7 @@ if ident == conn_log_ident {
           }
         }
       }
-      if so_ok && so_emit_dial_err {
+      if !so_force_reject && so_ok && so_emit_dial_err {
         rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
         rt_us, rt_err = parse_int(rt_us_str, base: 10)
         out_de = {
@@ -1113,9 +1191,9 @@ if ident == conn_log_ident {
           }
         }
         . = out_de
-      } else if so_ok {
+      } else if !so_force_reject && so_ok {
         . = { "_proxy_kind": "ignore" }
-      } else if is_targeted_oix || so_force_reject {
+      } else {
         out_rej = {
           "_proxy_kind": "rejected",
           "_metric_source": source_label,
@@ -1137,8 +1215,6 @@ if ident == conn_log_ident {
           }
         }
         . = out_rej
-      } else {
-        . = { "_proxy_kind": "ignore" }
       }
     } else if starts_with(raw_msg, "{") {
       mis_doc, mis_err = parse_json(raw_msg)

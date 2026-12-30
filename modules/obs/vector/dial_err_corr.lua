@@ -253,6 +253,13 @@ function process(event, emit)
     local settled = b.settled.map[key]
     if settled then
       if math.abs(ts_s - settled.ts_s) <= SETTLED_TTL_S then
+        if settled.grace_open then
+          settled.grace_open = nil
+          prune_settled(b, ts_s)
+          log._corr_emit = "text_open"
+          emit(event)
+          return
+        end
         prune_settled(b, ts_s)
         return
       end
@@ -292,6 +299,14 @@ function process(event, emit)
   if kind == "structured_conn" then
     local b = get_bucket(src, false)
     if b and has_cid then
+      local settled = b.settled.map[key]
+      if settled then
+        if math.abs(ts_s - settled.ts_s) <= SETTLED_TTL_S then
+          prune_settled(b, ts_s)
+          return
+        end
+        lru_remove(b.settled, settled)
+      end
       local existing = b.entries.map[key]
       if existing then
         local open_ts = existing.ts_s
@@ -322,6 +337,19 @@ function process(event, emit)
     if log._native_open_countable ~= false then
       local in_startup_grace = not startup_grace_done
       if (not has_cid) or in_startup_grace then
+        if has_cid then
+          if not b then
+            b = get_bucket(src, true)
+          end
+          if b then
+            lru_upsert(b.settled, key, ts_s)
+            local sn = b.settled.map[key]
+            if sn then
+              sn.grace_open = true
+            end
+            prune_settled(b, ts_s)
+          end
+        end
         log._corr_emit = "native_open"
         emit(event)
         return

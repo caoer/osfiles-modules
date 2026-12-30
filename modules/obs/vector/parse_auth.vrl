@@ -37,7 +37,7 @@ boot_id = if match(raw_boot, r'^[0-9a-f]{32}$') {
 rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
 mono_us_str = string(.__MONOTONIC_TIMESTAMP) ?? ""
 rt_us, rt_err = parse_int(rt_us_str, base: 10)
-if rt_err != null || rt_us <= 0 || mono_us_str == "" {
+if rt_err != null || rt_us <= 0 || !match(mono_us_str, r'^\d+$') {
   . = {
     "_auth_kind": "rejected",
     "_metric_source": source_label,
@@ -96,7 +96,7 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       p = parse_int(acc.port, base: 10) ?? 0
       is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
       is_vsock = ip_s == "UNKNOWN" && p == 65535
-      if !is_ip && !is_vsock {
+      if !(is_ip && p >= 1 && p <= 65535) && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -145,7 +145,7 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       p = parse_int(fail_m.port, base: 10) ?? 0
       is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
       is_vsock = ip_s == "UNKNOWN" && p == 65535
-      if !is_ip && !is_vsock {
+      if !(is_ip && p >= 1 && p <= 65535) && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -194,7 +194,7 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       p = parse_int(inv_m.port, base: 10) ?? 0
       is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
       is_vsock = ip_s == "UNKNOWN" && p == 65535
-      if !is_ip && !is_vsock {
+      if !(is_ip && p >= 1 && p <= 65535) && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
@@ -229,7 +229,7 @@ if rt_err != null || rt_us <= 0 || mono_us_str == "" {
       p = parse_int(cc_auth.port, base: 10) ?? 0
       is_ip = is_ipv4(ip_s) || is_ipv6(ip_s)
       is_vsock = ip_s == "UNKNOWN" && p == 65535
-      if !is_ip && !is_vsock {
+      if !(is_ip && p >= 1 && p <= 65535) && !is_vsock {
         . = {
           "_auth_kind": "rejected",
           "_metric_source": source_label,
