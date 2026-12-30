@@ -23,37 +23,53 @@ if jerr != null || !is_object(doc) {
     "_metric_source": source_label,
   }
 } else {
-  schema_v = int(doc.schema_v) ?? 0
+  schema_ok = exists(doc.schema_v) && is_integer(doc.schema_v) && int!(doc.schema_v) == 1
   stream = string(doc.stream) ?? ""
   event_id = string(doc.event_id) ?? ""
   raw_time = string(doc._time) ?? ""
 
-  # Validate RFC 3339 with explicit Z or numeric offset (reject naive local times).
-  time_has_tz = match(raw_time, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])$')
+  # Validate RFC 3339 with explicit Z or numeric offset (reject naive local times and leap second :60).
+  time_has_tz = match(raw_time, r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?(?:Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])$')
   parsed_ts, ts_err = parse_timestamp(raw_time, format: "%+")
   time_utc = if time_has_tz && ts_err == null {
     if ends_with(raw_time, "Z") {
       raw_time
     } else {
-      format_timestamp!(parsed_ts, format: "%Y-%m-%dT%H:%M:%S%.3fZ")
+      format_timestamp!(parsed_ts, format: "%Y-%m-%dT%H:%M:%S%.9fZ")
     }
   } else {
     ""
   }
 
-  raw_boot = downcase(string(doc.boot_id) ?? "")
-  boot_id = if match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
-    raw_boot
-  } else if raw_boot == "" {
+  has_boot = exists(doc.boot_id)
+  raw_boot = if has_boot && is_string(doc.boot_id) { downcase(string!(doc.boot_id)) } else { "" }
+  boot_id = if !has_boot {
     env_boot_id
+  } else if is_string(doc.boot_id) && match(raw_boot, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+    raw_boot
   } else {
     ""
   }
 
-  base_ok = (schema_v == 1) &&
+  base_ok = schema_ok &&
             match(event_id, r'^v1:[0-9a-f]{24}$') &&
             time_utc != "" &&
             boot_id != ""
+
+  # Clean identifier and path grammars (contract § 1, § 8.2, A05, R2-29, R13-10, R14-12):
+  # reject URLs, query/fragment, `/view/`, control bytes, CLI flags/argv, and raw backslashes
+  # while allowing canonical systemd `\x[0-9a-f]{2}` escapes in `cgroup`/`systemd_unit`,
+  # left-truncated `.../` paths on `cwd`/`script_path`, and valid spaced macOS `.app` /
+  # `Library/Application Support/...` paths.
+  bad_id_re = r'(?i)(?:://|[/?#\\\s\x00-\x1f\x7f]|^(?:https?|ftp|wss?|file|data|javascript):)'
+  bad_tag_re = r'(?i)(?:://|[/?#\\\x00-\x1f\x7f]|^(?:https?|ftp|wss?|file|data|javascript):)'
+  bad_model_re = r'(?i)(?:://|[?#\\\x00-\x1f\x7f]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+  bad_cg_re = r'(?i)(?:://|[?#\s\\\x00-\x1f\x7f]|/view/|^(?:https?|ftp|wss?|file|data|javascript):)'
+  bad_cwd_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/)'
+  bad_exe_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+  bad_sp_re = r'(?i)(?:://|[?#\x00-\x1f\x7f]|/view/|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):|(?:^|\s)--?[A-Za-z0-9_]|(?:^|\s)--(?:\s|$)|\s/|\.(?:py|sh|rb|pl|js|ts|mjs|cjs)\s+\S|\s[^\s/]+\.(?:py|sh|rb|pl|js|ts|mjs|cjs|csv|tsv|pdf|txt|md|json|yaml|yml|xml|html|log|conf|cfg|ini|env|sql|db|zip|tar|gz|docx?|xlsx?|pptx?)(?:\s|$))'
+  pp_bin_arg_re = r'(?i)^/(?:(?:usr/(?:local/)?s?bin|s?bin|opt/homebrew/bin)/[^\s/]+|nix/store/[^\s/]+/s?bin/[^\s/]+)\s+\S'
+  dotdot_seg_re = r'(?:^|/)\.\.(?:/|$)'
 
   if !base_ok {
     . = {
@@ -67,19 +83,39 @@ if jerr != null || !is_object(doc) {
     pid_v = if pid_present { int!(doc.pid) } else { 0 }
     ev_ok = (ev_type == "start" || ev_type == "end" || ev_type == "spawn")
     pid_ok = if (ev_type == "start" || ev_type == "end") { pid_present && pid_v > 0 } else { !exists(doc.pid) || (pid_present && pid_v > 0) }
-    if sid == "" || !ev_ok || !pid_ok {
+    has_prof = exists(doc.profile)
+    prof = if has_prof && is_string(doc.profile) { string!(doc.profile) } else { "" }
+    prof_ok = !has_prof || (is_string(doc.profile) && prof != "" && !match(prof, bad_id_re))
+    has_launcher = exists(doc.launcher)
+    launcher = if has_launcher && is_string(doc.launcher) { string!(doc.launcher) } else { "" }
+    launcher_ok = !has_launcher || (is_string(doc.launcher) && launcher != "" && !match(launcher, bad_id_re))
+    has_model = exists(doc.model)
+    model = if has_model && is_string(doc.model) { string!(doc.model) } else { "" }
+    model_ok = !has_model || (is_string(doc.model) && model != "" && !match(model, bad_model_re))
+    has_sb = exists(doc.spawned_by)
+    spawned_by = if has_sb && is_string(doc.spawned_by) { string!(doc.spawned_by) } else { "" }
+    sb_ok = !has_sb || (is_string(doc.spawned_by) && spawned_by != "" && !match(spawned_by, bad_id_re))
+    has_cg = exists(doc.cgroup)
+    cg = if has_cg && is_string(doc.cgroup) { string!(doc.cgroup) } else { "" }
+    cg_norm = replace(cg, r'\\x[0-9a-f]{2}', "_")
+    cg_ok = !has_cg || (is_string(doc.cgroup) && starts_with(cg, "/") && !match(cg_norm, bad_cg_re))
+    has_cwd = exists(doc.cwd)
+    cwd = if has_cwd && is_string(doc.cwd) { string!(doc.cwd) } else { "" }
+    cwd_body = replace(cwd, r'^\.\.\.', "")
+    cwd_ok = !has_cwd || (is_string(doc.cwd) && (starts_with(cwd, "/") || starts_with(cwd, ".../")) && cwd != ".../" && cwd == strip_whitespace(cwd) && !match(cwd_body, dotdot_seg_re) && !match(cwd_body, bad_cwd_re))
+    ids_ok = !match(sid, bad_id_re) && prof_ok && launcher_ok && sb_ok && model_ok
+    if sid == "" || !ev_ok || !pid_ok || !ids_ok || !cg_ok || !cwd_ok {
       . = { "_audit_kind": "rejected", "_metric_source": source_label }
     } else {
-      prof = string(doc.profile) ?? ""
       msg = "seat " + ev_type + " " + sid
-      if prof != "" { msg = msg + " profile=" + prof }
+      if has_prof { msg = msg + " profile=" + prof }
       if pid_present && pid_v > 0 { msg = msg + " pid=" + to_string(pid_v) }
       out = {
         "_audit_kind": "emit",
         "_metric_source": source_label,
         "schema_v": 1,
         "_time": time_utc,
-        "_msg": slice!(msg, 0, 512),
+        "_msg": truncate(msg, 512),
         "event_id": event_id,
         "host": host_cfg,
         "class": class_cfg,
@@ -89,27 +125,35 @@ if jerr != null || !is_object(doc) {
         "event": ev_type,
       }
       if pid_present && pid_v > 0 { out.pid = pid_v }
-      if (string(doc.cgroup) ?? "") != "" { out.cgroup = string!(doc.cgroup) }
-      if prof != "" { out.profile = prof }
-      if (string(doc.launcher) ?? "") != "" { out.launcher = string!(doc.launcher) }
-      if (string(doc.model) ?? "") != "" { out.model = string!(doc.model) }
-      if (string(doc.spawned_by) ?? "") != "" { out.spawned_by = string!(doc.spawned_by) }
-      if (string(doc.cwd) ?? "") != "" { out.cwd = string!(doc.cwd) }
+      if has_cg { out.cgroup = cg }
+      if has_prof { out.profile = prof }
+      if has_launcher { out.launcher = launcher }
+      if has_model { out.model = model }
+      if has_sb { out.spawned_by = spawned_by }
+      if has_cwd { out.cwd = cwd }
       . = out
     }
   } else if stream == "launch" {
     prof = string(doc.profile) ?? ""
     pid_ok = exists(doc.pid) && is_integer(doc.pid) && int!(doc.pid) > 0
-    cwd = string(doc.cwd) ?? ""
+    cwd_raw = if exists(doc.cwd) && is_string(doc.cwd) { string!(doc.cwd) } else { "" }
+    cwd_body = replace(cwd_raw, r'^\.\.\.', "")
+    cwd_ok = exists(doc.cwd) && is_string(doc.cwd) && (starts_with(cwd_raw, "/") || starts_with(cwd_raw, ".../")) && cwd_raw != ".../" && cwd_raw == strip_whitespace(cwd_raw) && !match(cwd_body, dotdot_seg_re) && !match(cwd_body, bad_cwd_re)
+    cwd = if cwd_ok { cwd_raw } else { "" }
+    has_cg = exists(doc.cgroup)
+    cg = if has_cg && is_string(doc.cgroup) { string!(doc.cgroup) } else { "" }
+    cg_norm = replace(cg, r'\\x[0-9a-f]{2}', "_")
+    cg_ok = !has_cg || (is_string(doc.cgroup) && starts_with(cg, "/") && !match(cg_norm, bad_cg_re))
     anc_ok = is_array(doc.ancestors) && length!(doc.ancestors) <= 3
     clean_anc = []
     if anc_ok {
       for_each(array!(doc.ancestors)) -> |_i, item| {
-        if !is_object(item) || !is_integer(item.pid) || !is_string(item.exe) {
+        if !is_object(item) || !is_integer(item.pid) || int!(item.pid) <= 0 || !is_string(item.exe) {
           anc_ok = false
         } else {
           ex = string!(item.exe)
-          if ex == "" || match(ex, r'\s') {
+          ex_nodel = replace(ex, r' \(deleted\)$', "")
+          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) {
             anc_ok = false
           } else {
             clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
@@ -118,21 +162,32 @@ if jerr != null || !is_object(doc) {
       }
     }
     has_sp = exists(doc.script_path)
-    sp = string(doc.script_path) ?? ""
-    sp_ok = !has_sp || (is_string(doc.script_path) && starts_with(sp, "/") && !match(sp, r'[\s\x00-\x1f]'))
-    if prof == "" || !pid_ok || cwd == "" || !anc_ok || !sp_ok {
+    sp = if has_sp && is_string(doc.script_path) { string!(doc.script_path) } else { "" }
+    sp_body = replace(sp, r'^\.\.\.', "")
+    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_body, dotdot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_body, pp_bin_arg_re))
+    has_sunit = exists(doc.systemd_unit)
+    sunit = if has_sunit && is_string(doc.systemd_unit) { string!(doc.systemd_unit) } else { "" }
+    sunit_norm = replace(sunit, r'\\x[0-9a-f]{2}', "_")
+    sunit_ok = !has_sunit || (is_string(doc.systemd_unit) && sunit != "" && !match(sunit_norm, bad_id_re))
+    has_sid = exists(doc.session_id)
+    sid = if has_sid && is_string(doc.session_id) { string!(doc.session_id) } else { "" }
+    sid_ok = !has_sid || (is_string(doc.session_id) && sid != "" && !match(sid, bad_id_re))
+    has_launcher = exists(doc.launcher)
+    launcher = if has_launcher && is_string(doc.launcher) { string!(doc.launcher) } else { "" }
+    launcher_ok = !has_launcher || (is_string(doc.launcher) && launcher != "" && !match(launcher, bad_id_re))
+    ids_ok = !match(prof, bad_id_re) && sunit_ok && sid_ok && launcher_ok
+    if prof == "" || !pid_ok || !cwd_ok || !cg_ok || !anc_ok || !sp_ok || !ids_ok {
       . = { "_audit_kind": "rejected", "_metric_source": source_label }
     } else {
       pid_v = int!(doc.pid)
-      launcher = string(doc.launcher) ?? ""
       msg = "launch " + prof + " pid=" + to_string(pid_v)
-      if launcher != "" { msg = msg + " launcher=" + launcher }
+      if has_launcher { msg = msg + " launcher=" + launcher }
       out = {
         "_audit_kind": "emit",
         "_metric_source": source_label,
         "schema_v": 1,
         "_time": time_utc,
-        "_msg": slice!(msg, 0, 512),
+        "_msg": truncate(msg, 512),
         "event_id": event_id,
         "host": host_cfg,
         "class": class_cfg,
@@ -143,28 +198,37 @@ if jerr != null || !is_object(doc) {
         "ancestors": clean_anc,
         "cwd": cwd,
       }
-      if (string(doc.cgroup) ?? "") != "" { out.cgroup = string!(doc.cgroup) }
-      if (string(doc.systemd_unit) ?? "") != "" { out.systemd_unit = string!(doc.systemd_unit) }
-      if has_sp && sp != "" { out.script_path = sp }
-      if (string(doc.session_id) ?? "") != "" { out.session_id = string!(doc.session_id) }
-      if launcher != "" { out.launcher = launcher }
+      if has_cg { out.cgroup = cg }
+      if has_sunit { out.systemd_unit = sunit }
+      if has_sp { out.script_path = sp }
+      if has_sid { out.session_id = sid }
+      if has_launcher { out.launcher = launcher }
       . = out
     }
   } else if stream == "req" {
     sid = string(doc.session_id) ?? ""
     rid = string(doc.request_id) ?? ""
-    if sid == "" || rid == "" {
+    has_model = exists(doc.model)
+    model = if has_model && is_string(doc.model) { string!(doc.model) } else { "" }
+    model_ok = !has_model || (is_string(doc.model) && model != "" && !match(model, bad_model_re))
+    has_prof = exists(doc.profile)
+    prof = if has_prof && is_string(doc.profile) { string!(doc.profile) } else { "" }
+    prof_ok = !has_prof || (is_string(doc.profile) && prof != "" && !match(prof, bad_id_re))
+    ids_ok = !match(sid, bad_id_re) &&
+             !match(rid, bad_id_re) &&
+             prof_ok &&
+             model_ok
+    if sid == "" || rid == "" || !ids_ok {
       . = { "_audit_kind": "rejected", "_metric_source": source_label }
     } else {
-      model = string(doc.model) ?? ""
       msg = "req " + sid + " " + rid
-      if model != "" { msg = msg + " model=" + model }
+      if has_model { msg = msg + " model=" + model }
       out = {
         "_audit_kind": "emit",
         "_metric_source": source_label,
         "schema_v": 1,
         "_time": time_utc,
-        "_msg": slice!(msg, 0, 512),
+        "_msg": truncate(msg, 512),
         "event_id": event_id,
         "host": host_cfg,
         "class": class_cfg,
@@ -173,8 +237,8 @@ if jerr != null || !is_object(doc) {
         "session_id": sid,
         "request_id": rid,
       }
-      if model != "" { out.model = model }
-      if (string(doc.profile) ?? "") != "" { out.profile = string!(doc.profile) }
+      if has_model { out.model = model }
+      if has_prof { out.profile = prof }
       . = out
     }
   } else if stream == "pick" {
@@ -182,16 +246,24 @@ if jerr != null || !is_object(doc) {
     picker = string(doc.picker) ?? ""
     strategy = string(doc.strategy) ?? ""
     pid_ok = exists(doc.pid) && is_integer(doc.pid) && int!(doc.pid) > 0
-    cwd = string(doc.cwd) ?? ""
+    cwd_raw = if exists(doc.cwd) && is_string(doc.cwd) { string!(doc.cwd) } else { "" }
+    cwd_body = replace(cwd_raw, r'^\.\.\.', "")
+    cwd_ok = exists(doc.cwd) && is_string(doc.cwd) && (starts_with(cwd_raw, "/") || starts_with(cwd_raw, ".../")) && cwd_raw != ".../" && cwd_raw == strip_whitespace(cwd_raw) && !match(cwd_body, dotdot_seg_re) && !match(cwd_body, bad_cwd_re)
+    cwd = if cwd_ok { cwd_raw } else { "" }
+    has_cg = exists(doc.cgroup)
+    cg = if has_cg && is_string(doc.cgroup) { string!(doc.cgroup) } else { "" }
+    cg_norm = replace(cg, r'\\x[0-9a-f]{2}', "_")
+    cg_ok = !has_cg || (is_string(doc.cgroup) && starts_with(cg, "/") && !match(cg_norm, bad_cg_re))
     anc_ok = is_array(doc.ancestors) && length!(doc.ancestors) <= 3
     clean_anc = []
     if anc_ok {
       for_each(array!(doc.ancestors)) -> |_i, item| {
-        if !is_object(item) || !is_integer(item.pid) || !is_string(item.exe) {
+        if !is_object(item) || !is_integer(item.pid) || int!(item.pid) <= 0 || !is_string(item.exe) {
           anc_ok = false
         } else {
           ex = string!(item.exe)
-          if ex == "" || match(ex, r'\s') {
+          ex_nodel = replace(ex, r' \(deleted\)$', "")
+          if ex == "" || ex != strip_whitespace(ex) || match(ex, bad_exe_re) || match(ex_nodel, pp_bin_arg_re) {
             anc_ok = false
           } else {
             clean_anc = push(clean_anc, { "pid": int!(item.pid), "exe": ex })
@@ -200,9 +272,25 @@ if jerr != null || !is_object(doc) {
       }
     }
     has_sp = exists(doc.script_path)
-    sp = string(doc.script_path) ?? ""
-    sp_ok = !has_sp || (is_string(doc.script_path) && starts_with(sp, "/") && !match(sp, r'[\s\x00-\x1f]'))
-    if picked == "" || (picker != "claude" && picker != "agy") || strategy == "" || !pid_ok || cwd == "" || !anc_ok || !sp_ok {
+    sp = if has_sp && is_string(doc.script_path) { string!(doc.script_path) } else { "" }
+    sp_body = replace(sp, r'^\.\.\.', "")
+    sp_ok = !has_sp || (is_string(doc.script_path) && (starts_with(sp, "/") || starts_with(sp, ".../")) && sp != ".../" && sp_body != "/" && sp == strip_whitespace(sp) && !match(sp_body, dotdot_seg_re) && !match(sp_body, bad_sp_re) && !match(sp_body, pp_bin_arg_re))
+    has_lmodel = exists(doc.launch_model)
+    lmodel = if has_lmodel && is_string(doc.launch_model) { string!(doc.launch_model) } else { "" }
+    lmodel_ok = !has_lmodel || (is_string(doc.launch_model) && lmodel != "" && !match(lmodel, bad_model_re))
+    has_sunit = exists(doc.systemd_unit)
+    sunit = if has_sunit && is_string(doc.systemd_unit) { string!(doc.systemd_unit) } else { "" }
+    sunit_norm = replace(sunit, r'\\x[0-9a-f]{2}', "_")
+    sunit_ok = !has_sunit || (is_string(doc.systemd_unit) && sunit != "" && !match(sunit_norm, bad_id_re))
+    has_sid = exists(doc.session_id)
+    sid = if has_sid && is_string(doc.session_id) { string!(doc.session_id) } else { "" }
+    sid_ok = !has_sid || (is_string(doc.session_id) && sid != "" && !match(sid, bad_id_re))
+    ids_ok = !match(picked, bad_id_re) &&
+             !match(strategy, bad_id_re) &&
+             sunit_ok &&
+             sid_ok &&
+             lmodel_ok
+    if picked == "" || (picker != "claude" && picker != "agy") || strategy == "" || !pid_ok || !cwd_ok || !cg_ok || !anc_ok || !sp_ok || !ids_ok {
       . = { "_audit_kind": "rejected", "_metric_source": source_label }
     } else {
       pid_v = int!(doc.pid)
@@ -212,7 +300,7 @@ if jerr != null || !is_object(doc) {
         "_metric_source": source_label,
         "schema_v": 1,
         "_time": time_utc,
-        "_msg": slice!(msg, 0, 512),
+        "_msg": truncate(msg, 512),
         "event_id": event_id,
         "host": host_cfg,
         "class": class_cfg,
@@ -225,11 +313,11 @@ if jerr != null || !is_object(doc) {
         "ancestors": clean_anc,
         "cwd": cwd,
       }
-      if (string(doc.launch_model) ?? "") != "" { out.launch_model = string!(doc.launch_model) }
-      if (string(doc.cgroup) ?? "") != "" { out.cgroup = string!(doc.cgroup) }
-      if (string(doc.systemd_unit) ?? "") != "" { out.systemd_unit = string!(doc.systemd_unit) }
-      if has_sp && sp != "" { out.script_path = sp }
-      if (string(doc.session_id) ?? "") != "" { out.session_id = string!(doc.session_id) }
+      if has_lmodel { out.launch_model = lmodel }
+      if has_cg { out.cgroup = cg }
+      if has_sunit { out.systemd_unit = sunit }
+      if has_sp { out.script_path = sp }
+      if has_sid { out.session_id = sid }
       . = out
     }
   } else if stream == "binding" {
@@ -238,21 +326,25 @@ if jerr != null || !is_object(doc) {
     prov = string(doc.account_provider) ?? ""
     etag = string(doc.exit_tag) ?? ""
     reason = string(doc.reason) ?? ""
-    eip = string(doc.exit_ip) ?? ""
-    eip_ok = eip == "" || is_ipv4(eip) || is_ipv6(eip)
+    has_eip = exists(doc.exit_ip)
+    eip = if has_eip && is_string(doc.exit_ip) { string!(doc.exit_ip) } else { "" }
+    eip_ok = !has_eip || (is_string(doc.exit_ip) && eip != "" && (is_ipv4(eip) || is_ipv6(eip)))
     prov_ok = prov == "anthropic" || prov == "google" || prov == "openai" || prov == "other"
     reason_ok = reason == "change" || reason == "daily" || reason == "retire"
-    if prof == "" || acct == "" || !prov_ok || etag == "" || !reason_ok || !eip_ok {
+    acct_ok = acct != "" && acct == downcase(acct) && !match(acct, bad_id_re)
+    etag_ok = etag != "" && etag == strip_whitespace(etag) && !match(etag, bad_tag_re)
+    ids_ok = !match(prof, bad_id_re) && acct_ok && etag_ok
+    if prof == "" || !prov_ok || !reason_ok || !eip_ok || !ids_ok {
       . = { "_audit_kind": "rejected", "_metric_source": source_label }
     } else {
       msg = "binding " + reason + " " + prof + " -> " + acct + " via " + etag
-      if eip != "" { msg = msg + " (" + eip + ")" }
+      if has_eip { msg = msg + " (" + eip + ")" }
       out = {
         "_audit_kind": "emit",
         "_metric_source": source_label,
         "schema_v": 1,
         "_time": time_utc,
-        "_msg": slice!(msg, 0, 512),
+        "_msg": truncate(msg, 512),
         "event_id": event_id,
         "host": host_cfg,
         "class": class_cfg,
@@ -264,7 +356,7 @@ if jerr != null || !is_object(doc) {
         "exit_tag": etag,
         "reason": reason,
       }
-      if eip != "" { out.exit_ip = eip }
+      if has_eip { out.exit_ip = eip }
       . = out
     }
   } else {

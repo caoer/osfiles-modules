@@ -52,7 +52,7 @@ if !is_kfw_prefix {
 
   rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
   mono_us_str = string(.__MONOTONIC_TIMESTAMP) ?? ""
-  rt_us, rt_err = parse_int(rt_us_str)
+  rt_us, rt_err = parse_int(rt_us_str, base: 10)
   if rt_err != null || rt_us <= 0 || mono_us_str == "" {
     . = {
       "_kfw_kind": "rejected",
@@ -121,7 +121,7 @@ if !is_kfw_prefix {
     dpt_bad = false
     dst_port = null
     if dpt_err == null {
-      p, p_err = parse_int(string!(dpt_m.v))
+      p, p_err = parse_int(string!(dpt_m.v), base: 10)
       if p_err != null || p < 1 || p > 65535 {
         dpt_bad = true
       } else {

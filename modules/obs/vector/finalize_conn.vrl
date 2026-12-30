@@ -95,7 +95,7 @@ if !is_structured && ((!has_in && !has_out) || (!has_out && !has_in_to && has_in
       "_metric_source": "internal:conn_finalize",
     }
   } else {
-    tag_url_re = r'(?i)(?:[/?#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'
+    tag_url_re = r'(?i)(?:[/?#\\]|(?:^|\s)(?:https?|ftp|wss?|file|data|javascript):)'
     # On structured events, control bytes in optional attribution fields were already sanitized to `?`
     # after URL-shape screening in parse_proxy_structured.vrl; keep screening `/#\` and URL schemes here.
     user_url_structured_re = r'(?i)(?:[/#\\]|^(?:https?|ftp|wss?|file|data|javascript):)'

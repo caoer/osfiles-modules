@@ -2676,7 +2676,8 @@ def test_outbound_mask_parse_hb_and_obs_hb_emit_validation() -> None:
 
 
 def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
-    """cos-stex-proxy sing-box-oix ERROR shapes drop cleanly with per-unit _metric_source; unknowns reject."""
+    """cos-stex-proxy sing-box-oix ERROR shapes drop cleanly with per-unit _metric_source
+    (and stay ignored in structured mode); mutations/unknowns/security errors reject fail-closed."""
     boot_id = "11111111-2222-4333-8444-555555555555"
     base_us = 1798611849919483
     positives = [
@@ -2693,6 +2694,22 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
         "ERROR[377895] [1003 1.2s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tls: handshake: write tcp [2001:db8::10]:54540->[2001:db8::20]:12258: write: broken pipe",
         "ERROR[377896] [1004 1.0s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tls: handshake: unexpected EOF",
         "ERROR[377897] [1005 1.0s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tcp: context deadline exceeded",
+        "+0800 2026-12-30 15:00:01 ERROR[377898] [1006 500µs] outbound/urltest[grp [v1]]: node n1: tcp: dial tcp4 27.44.143.48:14888: connect: connection timed out",
+        "ERROR[377899] [1007 8m0s] outbound/urltest[grp]: node n1: tcp: dial tcp6 [2001:db8::10]:0->[2001:db8::20]:14888: connect: network is unreachable",
+        "ERROR[377900] [1008 2ms] outbound/urltest[grp]: node n1: tls: handshake: write tcp 192.168.90.32:54540->27.44.143.2:12258: write: connection reset by peer",
+        "ERROR[377901] [1009 2ms] outbound/urltest[grp]: node n1: tls: handshake: read tcp 192.168.90.32:54540->27.44.143.2:12258: read: connection timed out",
+        "ERROR[377902] [1010 5.0s] outbound/oix[🇭🇰 香港 Fusion 11 [Advanced]]: node 🇭🇰 香港 Fusion 11 [Advanced]: tls: handshake: context deadline exceeded",
+        "ERROR[377903] [1011 1ms] outbound/urltest[🇭🇰 oix-hong-kong-auto]: outbound not found: 🇭🇰 香港 Fusion 11 [Advanced]",
+        "ERROR[377904] [1012 1ms] outbound/selector[oix-sel]: outbound not found: 🇺🇸 美国 Fusion 2",
+        "ERROR[377905] outbound/oix[oix]: outbound not found: 🇲🇾 马来西亚 Fusion 1",
+        "ERROR[377906] [1013 1ms] router: outbound not found: 🇭🇰 香港 Fusion 11 [Advanced]",
+        "ERROR[377907] [1014 1ms] connection: outbound not found: 🇭🇰 香港 Fusion 11 [Advanced]",
+    ]
+    reduced_only_positives = [
+        "ERROR[377908] [1015 1ms] inbound/shadowsocks[oix-ss]: process connection from 192.168.90.10:55555: outbound not found: 🇭🇰 香港 Fusion 11 [Advanced]",
+        "ERROR[377909] [1016 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: outbound not found: n1",
+        "ERROR[377910] [1017 1s] connection: open connection to 192.0.2.1:443 using outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied",
+        "ERROR[377911] [1018 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: node n1: tls: handshake: context deadline exceeded",
     ]
     negatives = [
         "ERROR[1] [10 1s] outbound/oix[node-a]: node node-b: snell reply: snell: server error 2: request denied",
@@ -2715,47 +2732,150 @@ def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
         "ERROR[18] [24 1s] outbound/urltest[grp]: node bad[unclosed: tls: handshake: context deadline exceeded",
         "ERROR[19] [25 1s] outbound/urltest[grp]: node a: b: tls: handshake: context deadline exceeded",
         "ERROR[20] [26 1s] outbound/urltest[grp]: unexpected panic token=xyz",
-        "ERROR[21] [27 1s] outbound/trojan[tj-1]: node tj-1: tls: handshake: context deadline exceeded",
-        "FATAL[22] [28 1s] outbound/oix[node-a]: node node-a: snell reply: snell: server error 2: request denied",
-        "WARN[23] [29 1s] outbound/urltest[grp]: node n1: tls: handshake: context deadline exceeded",
+        "ERROR[21] outbound/oix[psk=TEST]: node psk=TEST: snell reply: snell: server error 2: request denied",
+        "ERROR[22] outbound/urltest[grp]: node token=TEST: tcp: dial tcp 192.0.2.1:443: i/o timeout",
+        "ERROR[23] outbound/urltest[password=TEST]: node n1: tcp: dial tcp 192.0.2.1:443: i/o timeout",
+        "ERROR[24] [10 1s] outbound/urltest[grp]: node foo https:evil: tls: handshake: context deadline exceeded",
+        "ERROR[25] [10 not-a-duration] outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied",
+        "ERROR[26] [10 token=TEST] outbound/urltest[grp]: node n1: tcp: dial tcp 192.0.2.1:443: i/o timeout",
+        "ERROR[27] [10 \x00SECRET_CRED] outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied",
+        "ERROR[28]\noutbound/urltest[grp]: node n1: tcp: dial tcp 192.0.2.1:443: i/o timeout",
+        "2026-99-99 99:99:99 ERROR[29] outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied",
+        "ERROR[30] [10 1s] outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied\t",
+        "ERROR[31] [10 1s] outbound/urltest[grp]: node n1: tls: handshake: read tcp 192.0.2.2:31234->192.0.2.1:443: write: broken pipe",
+        "ERROR[32] outbound/urltest[grp]: node n1: tls: handshake: write tcp 192.0.2.2:31234->192.0.2.1:443: read: connection reset by peer",
+        "ERROR[33] [10 1s] outbound/urltest[grp]: node n1: tls: handshake: read tcp 192.0.2.2:31234->[2001:db8::1]:443: read: connection reset by peer",
+        "ERROR[34] outbound/urltest[grp]: node n1: tcp: dial tcp 192.0.2.2:0->[2001:db8::1]:443: i/o timeout",
+        "ERROR[35] [10 1s] outbound/urltest[grp]: node n1: tcp: dial tcp4 [2001:db8::1]:443: i/o timeout",
+        "ERROR[36] [10 1s] outbound/urltest[grp]: node n1: tcp: dial tcp6 192.0.2.1:443: i/o timeout",
+        "ERROR[37] [10 1s] outbound/urltest[grp]: node n1: tcp: dial tcp 192.0.2.2:0->999.999.999.999:443: i/o timeout",
+        "ERROR[38] [10 1s] outbound/urltest[grp]: node n1: tcp: dial tcp [not-v6]:443: i/o timeout",
+        "ERROR[39] [10 1s] outbound/urltest[grp]: node n1: tcp: dial tcp [2001:db8::1]:0: i/o timeout",
+        "ERROR[40] [10 1s] outbound/urltest[grp]: node  n1 : tls: handshake: context deadline exceeded",
+        "ERROR[41] [10 1s] outbound/urltest[a: b]: node n1: tls: handshake: context deadline exceeded",
+        "ERROR[42] [4294967296 1s] outbound/oix[n1]: node n1: snell reply: snell: server error 2: request denied",
+        "ERROR[43] [10 1s] outbound/urltest[grp]: outbound not found: psk=secret",
+        "ERROR[44] [10 1s] router: outbound not found: https://evil/x",
+        "ERROR[45] [10 1s] connection: outbound not found: ",
+        "ERROR[46] router: outbound not found: n1",
+        "FATAL[47] [28 1s] outbound/oix[node-a]: node node-a: snell reply: snell: server error 2: request denied",
     ]
-    rows = [
-        {
-            "_BOOT_ID": boot_id.replace("-", ""),
-            "__REALTIME_TIMESTAMP": str(base_us + idx * 1000),
-            "_SYSTEMD_UNIT": "sing-box-oix.service",
-            "_SYSTEMD_INVOCATION_ID": "inv-oix",
-            "_PID": "1034",
-            "message": msg,
-        }
-        for idx, msg in enumerate(positives + negatives)
+    reduced_only_negatives = [
+        "ERROR[48] [27 1s] outbound/trojan[tj-1]: node tj-1: tls: handshake: context deadline exceeded",
+        "WARN[49] [29 1s] outbound/urltest[grp]: node n1: tls: handshake: context deadline exceeded",
+        "ERROR[50] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: node n1: tls: handshake: x509: certificate signed by unknown authority",
+        "ERROR[51] [10 1s] connection: open connection to 192.0.2.1:443 using outbound/urltest[grp]: node n1: tls: handshake: x509: certificate signed by unknown authority",
+        "ERROR[52] [10 1s] connection: open connection to 999.999.999.999:65536 using outbound/oix[n1]: unexpected panic",
+        "ERROR[53] [10 1s] connection: open connection to",
+        "ERROR[54] [10 1s] connection: connection upload finished token=SECRET https://evil",
     ]
-    env = {
-        **os.environ,
-        "OBS_HOST": "cos-stex-proxy",
-        "OBS_CLASS": "cos",
-        "OBS_BOOT_ID": boot_id,
-        "OBS_PROXY_SOURCE": "journald:sing-box-proxy",
-    }
-    cp = subprocess.run(
-        ["vector", "vrl", "--program", str(HERE / "vector" / "parse_proxy.vrl")],
-        input="\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    out = [json.loads(ln) for ln in cp.stdout.splitlines() if ln.strip()]
-    assert len(out) == len(rows)
-    for i, m in enumerate(positives):
+
+    def _mk_rows(msgs: list[str]) -> list[dict[str, Any]]:
+        return [
+            {
+                "_BOOT_ID": boot_id.replace("-", ""),
+                "__REALTIME_TIMESTAMP": str(base_us + idx * 1000),
+                "_SYSTEMD_UNIT": "sing-box-oix.service",
+                "_SYSTEMD_INVOCATION_ID": "inv-oix",
+                "_PID": "1034",
+                "message": msg,
+            }
+            for idx, msg in enumerate(msgs)
+        ]
+
+    all_reduced_pos = positives + reduced_only_positives
+    all_reduced_neg = negatives + reduced_only_negatives
+    out = _run_parse_proxy_vrl(_mk_rows(all_reduced_pos + all_reduced_neg))
+    assert len(out) == len(all_reduced_pos) + len(all_reduced_neg)
+    for i, m in enumerate(all_reduced_pos):
         assert out[i] == {
             "_proxy_kind": "expected_drop",
             "_metric_source": "journald:sing-box-oix",
         }, f"positive[{i}] failed: {m!r} -> {out[i]}"
-    for j, m in enumerate(negatives):
-        idx = len(positives) + j
+    for j, m in enumerate(all_reduced_neg):
+        idx = len(all_reduced_pos) + j
         assert out[idx] == {
             "_proxy_kind": "rejected",
             "_metric_source": "journald:sing-box-oix",
         }, f"negative[{j}] MUST reject: {m!r} -> {out[idx]}"
+
+    # Structured-mode parity
+    s_out = _run_parse_proxy_structured_vrl(_mk_rows(positives + negatives))
+    assert len(s_out) == len(positives) + len(negatives)
+    for i, m in enumerate(positives):
+        assert s_out[i] == {"_proxy_kind": "ignore"}, f"structured positive[{i}] failed: {m!r} -> {s_out[i]}"
+    for j, m in enumerate(negatives):
+        idx = len(positives) + j
+        assert s_out[idx] == {
+            "_proxy_kind": "rejected",
+            "_metric_source": "journald:sing-box-oix",
+        }, f"structured negative[{j}] MUST reject: {m!r} -> {s_out[idx]}"
+
+
+def test_vrl_parse_int_base10_and_parse_audit_contract_parity() -> None:
+    """Every parse_int( call across modules/obs/vector/*.vrl specifies base: 10,
+    and parse_audit.vrl enforces contract § 1 URL/argv redaction and § 2.4 9-digit RFC 3339."""
+    vrl_dir = HERE / "vector"
+    offenders: list[str] = []
+    for p in sorted(vrl_dir.glob("*.vrl")):
+        for lineno, line in enumerate(p.read_text().splitlines(), 1):
+            if "parse_int(" in line and "base: 10" not in line:
+                offenders.append(f"{p.name}:{lineno}: {line.strip()}")
+    assert not offenders, f"parse_int without explicit base: 10: {offenders}"
+
+    audit_rows = [
+        # 0: valid 9-digit nanosecond UTC timestamp -> emit
+        {
+            "message": json.dumps(
+                {
+                    "schema_v": 1,
+                    "stream": "seat",
+                    "event_id": "v1:aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "_time": "2026-12-30T07:00:00.123456789Z",
+                    "boot_id": "33333333-4444-4555-8666-777777777777",
+                    "session_id": "54ff8877",
+                    "event": "start",
+                    "pid": 1234,
+                    "cwd": "/home/caoer115",
+                }
+            )
+        },
+        # 1: offset timestamp preserves nanosecond precision -> %.9fZ
+        {
+            "message": json.dumps(
+                {
+                    "schema_v": 1,
+                    "stream": "seat",
+                    "event_id": "v1:bbbbbbbbbbbbbbbbbbbbbbbb",
+                    "_time": "2026-12-30T15:00:00.123456+08:00",
+                    "boot_id": "33333333-4444-4555-8666-777777777777",
+                    "session_id": "54ff8877",
+                    "event": "start",
+                    "pid": 1234,
+                    "cwd": "/home/caoer115",
+                }
+            )
+        },
+        # 2: URL / /view/ / argv leak in seat cwd -> rejected
+        {
+            "message": json.dumps(
+                {
+                    "schema_v": 1,
+                    "stream": "seat",
+                    "event_id": "v1:cccccccccccccccccccccccc",
+                    "_time": "2026-12-30T07:00:00Z",
+                    "boot_id": "33333333-4444-4555-8666-777777777777",
+                    "session_id": "54ff8877",
+                    "event": "start",
+                    "pid": 1234,
+                    "cwd": "/usr/bin/curl --token=SECRET https://evil.test/view/secret123?k=v",
+                }
+            )
+        },
+    ]
+    a_out = _run_vrl("parse_audit.vrl", audit_rows)
+    assert a_out[0]["_audit_kind"] == "emit", a_out[0]
+    assert a_out[0]["_time"] == "2026-12-30T07:00:00.123456789Z", a_out[0]
+    assert a_out[1]["_audit_kind"] == "emit", a_out[1]
+    assert a_out[1]["_time"] == "2026-12-30T07:00:00.123456000Z", a_out[1]
+    assert a_out[2]["_audit_kind"] == "rejected", a_out[2]

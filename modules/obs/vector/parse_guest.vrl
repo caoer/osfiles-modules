@@ -59,7 +59,7 @@ if guest == "" {
 
   rt_us_str = string(.__REALTIME_TIMESTAMP) ?? ""
   mono_us_str = string(.__MONOTONIC_TIMESTAMP) ?? ""
-  rt_us, rt_err = parse_int(rt_us_str)
+  rt_us, rt_err = parse_int(rt_us_str, base: 10)
   if rt_err != null || rt_us <= 0 || mono_us_str == "" {
     . = {
       "_guest_kind": "rejected",
@@ -134,13 +134,13 @@ if guest == "" {
       exit_code = null
       if (action == "stop" || action == "fail") && !sig_exited && exit_code_kind != "killed" && exit_code_kind != "dumped" {
         if exit_status_raw != "" {
-          ec, ec_err = parse_int(exit_status_raw)
+          ec, ec_err = parse_int(exit_status_raw, base: 10)
           if ec_err == null && ec >= 0 {
             exit_code = ec
           }
         }
         if exit_code == null && fail_exited_err == null {
-          ec, ec_err = parse_int(string!(fail_exited_m.code))
+          ec, ec_err = parse_int(string!(fail_exited_m.code), base: 10)
           if ec_err == null && ec >= 0 {
             exit_code = ec
           }

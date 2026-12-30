@@ -5,7 +5,7 @@
 msg = string(.message) ?? ""
 m, err = parse_regex(msg, r'\bSuppressed\s+(?P<n>\d+)\s+messages\b')
 if err == null {
-  n = parse_int(m.n) ?? 0
+  n = parse_int(m.n, base: 10) ?? 0
   if n > 0 {
     . = {
       "_suppressed_hit": true,
