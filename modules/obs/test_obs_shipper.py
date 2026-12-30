@@ -2673,3 +2673,89 @@ def test_outbound_mask_parse_hb_and_obs_hb_emit_validation() -> None:
     assert ok_ev["connlog_dropped"] == 0
     assert "connlog_errors" not in ok_ev
     assert "structured_fallback_sources" not in ok_ev
+
+
+def test_parse_proxy_oix_snell_and_urltest_errors_fail_closed() -> None:
+    """cos-stex-proxy sing-box-oix ERROR shapes drop cleanly with per-unit _metric_source; unknowns reject."""
+    boot_id = "11111111-2222-4333-8444-555555555555"
+    base_us = 1798611849919483
+    positives = [
+        "\x1b[31mERROR\x1b[0m[387100] [\x1b[38;5;227m1239090651\x1b[0m 7.26s] outbound/oix[🇭🇰 香港 Fusion 11 [Advanced]]: node 🇭🇰 香港 Fusion 11 [Advanced]: snell reply: snell: server error 2: request denied",
+        "\x1b[31mERROR\x1b[0m[387246] [\x1b[38;5;47m48565750\x1b[0m 10.14s] outbound/oix[🇭🇰 香港 Fusion 11 [Advanced]]: node 🇭🇰 香港 Fusion 11 [Advanced]: snell reply: snell: server error 4: setup failed",
+        "\x1b[31mERROR\x1b[0m[387565] outbound/oix[🇺🇸 美国 Fusion 2]: node 🇺🇸 美国 Fusion 2: snell reply: snell: server error 4: setup failed",
+        "ERROR[387566] outbound/oix[🇲🇾 马来西亚 Fusion 1]: node 🇲🇾 马来西亚 Fusion 1: snell reply: snell: server error 2: request denied",
+        "\x1b[31mERROR\x1b[0m[387100] [\x1b[38;5;38m3702758125\x1b[0m 15.0s] outbound/urltest[🇲🇾 oix-malaysia-auto]: node 🇲🇾 马来西亚 Fusion 1: tls: handshake: context deadline exceeded",
+        "\x1b[31mERROR\x1b[0m[382693] [\x1b[38;5;85m2843904146\x1b[0m 5.0s] outbound/urltest[🇭🇰 oix-hong-kong-auto]: node 🇭🇰 香港 Fusion 11 [Advanced]: tcp: dial tcp 27.44.143.48:14888: i/o timeout",
+        "ERROR[382694] outbound/urltest[🇭🇰 oix-hong-kong-auto]: node 🇭🇰 香港 Fusion 11 [Advanced]: tcp: dial tcp 27.44.143.48:14888: i/o timeout",
+        "ERROR[382695] [1001 5.0s] outbound/urltest[🇭🇰 oix-hong-kong-auto]: node 🇭🇰 香港 Fusion 11 [Advanced]: tcp: dial tcp 192.168.90.32:0->27.44.143.48:14888: connect: connection refused",
+        "ERROR[382696] [1002 5.0s] outbound/urltest[🇭🇰 oix-hong-kong-auto]: node 🇭🇰 香港 Fusion 11 [Advanced]: tcp: dial tcp [2001:db8::1]:14888: i/o timeout",
+        "\x1b[31mERROR\x1b[0m[377894] [\x1b[38;5;86m584843846\x1b[0m 3.7s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tls: handshake: read tcp 192.168.90.32:54540->27.44.143.2:12258: read: connection reset by peer",
+        "ERROR[377895] [1003 1.2s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tls: handshake: write tcp [2001:db8::10]:54540->[2001:db8::20]:12258: write: broken pipe",
+        "ERROR[377896] [1004 1.0s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tls: handshake: unexpected EOF",
+        "ERROR[377897] [1005 1.0s] outbound/urltest[🇹🇭 oix-thailand-auto]: node 🇹🇭 泰国 Fusion 1: tcp: context deadline exceeded",
+    ]
+    negatives = [
+        "ERROR[1] [10 1s] outbound/oix[node-a]: node node-b: snell reply: snell: server error 2: request denied",
+        "ERROR[2] [11 1s] outbound/oix[node-a]: node node-a: snell reply: snell: server error 1: invalid psk=secret",
+        "ERROR[3] [12 1s] outbound/oix[node-a]: node node-a: snell reply: snell: server error 2: request denied trailing",
+        "ERROR[4] outbound/oix[oix]: catalog fetch failed: 401 unauthorized token=abc",
+        "ERROR[5] [13 1s] outbound/oix[oix]: unexpected panic",
+        "ERROR[6] outbound/oix[ node-a ]: node  node-a : snell reply: snell: server error 2: request denied",
+        "ERROR[7] outbound/oix[https://evil/x]: node https://evil/x: snell reply: snell: server error 2: request denied",
+        "ERROR[8] [14 1s] outbound/oix[node-a]: node node-a: snell reply: \x1b[31msnell: server error 2: request denied\x1b[0m",
+        "ERROR[9] [15 1s] outbound/urltest[grp]: node n1: tls: the server did not accept ECH",
+        "ERROR[10] [16 1s] outbound/urltest[grp]: node n1: tls: handshake: x509: certificate signed by unknown authority",
+        "ERROR[11] [17 1s] outbound/urltest[grp]: node n1: resolve: answered the decoy address 119.40.182.189",
+        "ERROR[12] [18 1s] outbound/urltest[grp]: node n1: tcp: dial tcp 999.999.999.999:14888: i/o timeout",
+        "ERROR[13] [19 1s] outbound/urltest[grp]: node n1: tcp: dial tcp 27.44.143.48:65536: i/o timeout",
+        "ERROR[14] [20 1s] outbound/urltest[grp]: node n1: tcp: dial tcp 27.44.143.48:0: i/o timeout",
+        "ERROR[15] [21 1s] outbound/urltest[grp]: node n1: tls: handshake: read tcp 192.168.90.32:0->27.44.143.2:12258: read: connection reset by peer",
+        "ERROR[16] [22 1s] outbound/urltest[grp]: node n1: tcp: dial tcp 27.44.143.48:0443: i/o timeout",
+        "ERROR[17] [23 1s] outbound/urltest[grp]: node https://evil/path: tls: handshake: context deadline exceeded",
+        "ERROR[18] [24 1s] outbound/urltest[grp]: node bad[unclosed: tls: handshake: context deadline exceeded",
+        "ERROR[19] [25 1s] outbound/urltest[grp]: node a: b: tls: handshake: context deadline exceeded",
+        "ERROR[20] [26 1s] outbound/urltest[grp]: unexpected panic token=xyz",
+        "ERROR[21] [27 1s] outbound/trojan[tj-1]: node tj-1: tls: handshake: context deadline exceeded",
+        "FATAL[22] [28 1s] outbound/oix[node-a]: node node-a: snell reply: snell: server error 2: request denied",
+        "WARN[23] [29 1s] outbound/urltest[grp]: node n1: tls: handshake: context deadline exceeded",
+    ]
+    rows = [
+        {
+            "_BOOT_ID": boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(base_us + idx * 1000),
+            "_SYSTEMD_UNIT": "sing-box-oix.service",
+            "_SYSTEMD_INVOCATION_ID": "inv-oix",
+            "_PID": "1034",
+            "message": msg,
+        }
+        for idx, msg in enumerate(positives + negatives)
+    ]
+    env = {
+        **os.environ,
+        "OBS_HOST": "cos-stex-proxy",
+        "OBS_CLASS": "cos",
+        "OBS_BOOT_ID": boot_id,
+        "OBS_PROXY_SOURCE": "journald:sing-box-proxy",
+    }
+    cp = subprocess.run(
+        ["vector", "vrl", "--program", str(HERE / "vector" / "parse_proxy.vrl")],
+        input="\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    out = [json.loads(ln) for ln in cp.stdout.splitlines() if ln.strip()]
+    assert len(out) == len(rows)
+    for i, m in enumerate(positives):
+        assert out[i] == {
+            "_proxy_kind": "expected_drop",
+            "_metric_source": "journald:sing-box-oix",
+        }, f"positive[{i}] failed: {m!r} -> {out[i]}"
+    for j, m in enumerate(negatives):
+        idx = len(positives) + j
+        assert out[idx] == {
+            "_proxy_kind": "rejected",
+            "_metric_source": "journald:sing-box-oix",
+        }, f"negative[{j}] MUST reject: {m!r} -> {out[idx]}"

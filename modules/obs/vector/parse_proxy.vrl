@@ -283,7 +283,9 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
         # naive HTTP server listener shutdown, unkeyed cloudflared tunnel errors,
         # unkeyed shadowsocks redis-pubsub reconnect/parse errors and
         # endpoint-validated UDP packet errors, unkeyed connection errors with
-        # validated endpoints, and sing-box shutdown close notices.
+        # validated endpoints, strictly bounded outbound/oix Snell reply errors
+        # and outbound/urltest oix node TCP/TLS-handshake network errors, and
+        # sing-box shutdown close notices.
         err_drop = false
         if (has_cid && (starts_with(rest, "connection:") || starts_with(rest, "router:") || starts_with(rest, "dns:")) &&
             match(rest, r'^(?:connection:\s+(?:open (?:packet )?connection to|listen packet connection|report handshake success:|connection (?:upload|download) (?:finished|closed|handshake)|packet (?:upload|download) (?:finished|closed))|router:\s+lookup\s+\S+:|dns:\s+lookup failed for\s+\S+:)')) ||
@@ -365,6 +367,112 @@ if rt_err != null || rt_us <= 0 || ts_err != null {
                     } else {
                       uc_dh = downcase(replace(uc_h, r'\.$', ""))
                       if uc_dh != "invalid.invalid" && length(uc_dh) <= 253 && !match(uc_dh, r'[a-z0-9-]{64}') && !is_ipv4(uc_dh) && !is_ipv6(uc_dh) && (match(uc_dh, fqdn_re) || (match(uc_dh, single_label_re) && match(uc_dh, r'[a-z]'))) {
+                        err_drop = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else if starts_with(rest, "outbound/") {
+          eo_hdr, eo_hdr_err = parse_regex(rest, r'^outbound/(?P<proto>[^\s\[:]+)\[(?P<tail>.+)$')
+          if eo_hdr_err == null {
+            eo_parts = split(string!(eo_hdr.tail), "]: ", limit: 2)
+            eo_tag = if length(eo_parts) == 2 { string!(eo_parts[0]) } else { "" }
+            if length(eo_parts) == 2 && eo_tag != "" && eo_tag == strip_whitespace(eo_tag) && !match(eo_tag, tag_bad_re) && !contains(eo_tag, ": ") && match(eo_tag, tag_balanced_brackets_re) {
+              eo_proto = string!(eo_hdr.proto)
+              eo_raw_body = string!(eo_parts[1])
+              if eo_proto == "oix" {
+                # protocol/oix/member.go replyConn.Read:
+                # `node <tag>: snell reply: <err>` (keyed or unkeyed).
+                # Require exact tag == node and a strictly closed set of verified
+                # benign upstream Snell server error replies.
+                oix_snell_prefix = "node " + eo_tag + ": snell reply: "
+                if starts_with(eo_raw_body, oix_snell_prefix) {
+                  oix_snell_parts = split(eo_raw_body, oix_snell_prefix, limit: 2)
+                  snell_err = if length(oix_snell_parts) == 2 { string!(oix_snell_parts[1]) } else { "" }
+                  if snell_err == "snell: server error 2: request denied" ||
+                     snell_err == "snell: server error 4: setup failed" {
+                    err_drop = true
+                  }
+                }
+              } else if eo_proto == "urltest" && starts_with(eo_raw_body, "node ") {
+                # protocol/group/urltest.go DialContext/ListenPacket forwarding
+                # oix member TCP dial or TLS handshake network errors:
+                # `node <node>: (tcp|tls): ...` (keyed or unkeyed).
+                # Never drop ECH/ALPN/x509/cert/resolve/unknown errors.
+                ut_parts = split(slice!(eo_raw_body, 5), ": ", limit: 2)
+                ut_node = if length(ut_parts) == 2 { string!(ut_parts[0]) } else { "" }
+                ut_rest = if length(ut_parts) == 2 { string!(ut_parts[1]) } else { "" }
+                if length(ut_parts) == 2 && ut_node != "" && ut_node == strip_whitespace(ut_node) && !match(ut_node, tag_bad_re) && !contains(ut_node, ": ") && match(ut_node, tag_balanced_brackets_re) {
+                  if ut_rest == "tls: handshake: context deadline exceeded" ||
+                     ut_rest == "tls: handshake: context canceled" ||
+                     ut_rest == "tls: handshake: i/o timeout" ||
+                     ut_rest == "tls: handshake: EOF" ||
+                     ut_rest == "tls: handshake: unexpected EOF" ||
+                     ut_rest == "tcp: context deadline exceeded" ||
+                     ut_rest == "tcp: context canceled" ||
+                     ut_rest == "tcp: i/o timeout" {
+                    err_drop = true
+                  } else {
+                    ut_net_m, ut_net_err = parse_regex(
+                      ut_rest,
+                      r'^(?:(?P<kind>tcp): dial tcp (?P<a1>(?:\[[0-9a-fA-F:.]+\]|[^:\s>]+):(?:0|[1-9][0-9]{0,4}))(?:->(?P<a2>(?:\[[0-9a-fA-F:.]+\]|[^:\s>]+):[1-9][0-9]{0,4}))?: (?:i/o timeout|EOF|context deadline exceeded|context canceled|connect: connection refused|connect: network is unreachable|connect: no route to host|connect: connection reset by peer|connection reset by peer|use of closed network connection)|(?P<kind2>tls): handshake: (?:read|write) tcp (?P<b1>(?:\[[0-9a-fA-F:.]+\]|[^:\s>]+):[1-9][0-9]{0,4})->(?P<b2>(?:\[[0-9a-fA-F:.]+\]|[^:\s>]+):[1-9][0-9]{0,4}): (?:i/o timeout|EOF|read: connection reset by peer|write: broken pipe|connection reset by peer|broken pipe|use of closed network connection))$'
+                    )
+                    if ut_net_err == null {
+                      ut_ep1 = ""
+                      ut_ep2 = ""
+                      ut_ep1_min_port = 1
+                      if is_string(ut_net_m.kind) && string!(ut_net_m.kind) == "tcp" {
+                        ut_ep1 = string!(ut_net_m.a1)
+                        ut_ep2 = if is_string(ut_net_m.a2) { string!(ut_net_m.a2) } else { "" }
+                        if ut_ep2 != "" {
+                          ut_ep1_min_port = 0
+                        }
+                      } else {
+                        ut_ep1 = string!(ut_net_m.b1)
+                        ut_ep2 = string!(ut_net_m.b2)
+                      }
+                      ut_ep1_ok = false
+                      if starts_with(ut_ep1, "[") {
+                        u6, u6_err = parse_regex(ut_ep1, r'^\[(?P<ip>[^\]]+)\]:(?P<port>0|[1-9][0-9]{0,4})$')
+                        if u6_err == null {
+                          u_p, u_pe = parse_int(u6.port, base: 10)
+                          if u_pe == null && is_ipv6(string!(u6.ip)) && u_p >= ut_ep1_min_port && u_p <= 65535 {
+                            ut_ep1_ok = true
+                          }
+                        }
+                      } else {
+                        u4, u4_err = parse_regex(ut_ep1, r'^(?P<ip>[^:\s]+):(?P<port>0|[1-9][0-9]{0,4})$')
+                        if u4_err == null {
+                          u_p, u_pe = parse_int(u4.port, base: 10)
+                          if u_pe == null && is_ipv4(string!(u4.ip)) && u_p >= ut_ep1_min_port && u_p <= 65535 {
+                            ut_ep1_ok = true
+                          }
+                        }
+                      }
+                      ut_ep2_ok = ut_ep2 == ""
+                      if ut_ep1_ok && ut_ep2 != "" {
+                        if starts_with(ut_ep2, "[") {
+                          u6b, u6b_err = parse_regex(ut_ep2, r'^\[(?P<ip>[^\]]+)\]:(?P<port>[1-9][0-9]{0,4})$')
+                          if u6b_err == null {
+                            u_pb, u_pbe = parse_int(u6b.port, base: 10)
+                            if u_pbe == null && is_ipv6(string!(u6b.ip)) && u_pb >= 1 && u_pb <= 65535 {
+                              ut_ep2_ok = true
+                            }
+                          }
+                        } else {
+                          u4b, u4b_err = parse_regex(ut_ep2, r'^(?P<ip>[^:\s]+):(?P<port>[1-9][0-9]{0,4})$')
+                          if u4b_err == null {
+                            u_pb, u_pbe = parse_int(u4b.port, base: 10)
+                            if u_pbe == null && is_ipv4(string!(u4b.ip)) && u_pb >= 1 && u_pb <= 65535 {
+                              ut_ep2_ok = true
+                            }
+                          }
+                        }
+                      }
+                      if ut_ep1_ok && ut_ep2_ok {
                         err_drop = true
                       }
                     }
